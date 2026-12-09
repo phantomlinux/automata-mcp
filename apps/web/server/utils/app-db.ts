@@ -527,3 +527,66 @@ export interface AppMcpTokenClient {
   last_seen: string
   sessions: number
 }
+
+/**
+ * A token's outbound "new messages" webhook (#381). One per token: delivery
+ * re-runs that token's MCP authorization, so scope and revocation decide.
+ * `auth_header_value` and `signing_secret` are secrets — plain columns like
+ * `instances.api_key`, never projected to the UI after creation. See
+ * message-webhook-core.ts. Not in `AppTable`: keyed on `token_id`, no `id`.
+ */
+export interface AppMessageWebhook {
+  token_id: string
+  instance: string
+  url: string
+  /** `''` = no extra header. */
+  auth_header_name: string
+  auth_header_value: string
+  signing_secret: string
+  /** Absent (NULL) = every chat the token reaches; a list only narrows. */
+  chat_allowlist?: unknown
+  enabled: boolean
+  created_by?: string
+  created?: string
+  updated?: string
+}
+
+export type MessageWebhookEventStatus = 'pending' | 'delivering' | 'delivered' | 'failed' | 'dropped'
+
+/**
+ * One hint about one chat, coalesced while `pending`. `id` is the event id the
+ * receiver dedupes on. `lease_until` absent = free; `lease_owner` fences the
+ * finishing write. Not in `AppTable`: no `updated` column for `updateRow`.
+ */
+export interface AppMessageWebhookEvent {
+  id: string
+  webhook: string
+  chat_jid: string
+  chat_jid_alt?: string
+  first_message_at: string
+  last_message_at: string
+  message_count: number
+  status: MessageWebhookEventStatus
+  attempts: number
+  due_at: string
+  lease_until?: string
+  lease_owner?: string
+  last_status?: number
+  last_error?: string
+  delivered_at?: string
+  /** Last claim by a worker; enqueue spaces the chat's next hint after it. */
+  claimed_at?: string
+  created?: string
+}
+
+/** One POST tried for an event. `status_code` absent = no answer. */
+export interface AppMessageWebhookAttempt {
+  /** bigint identity; postgres.js returns int8 as a string. */
+  id: string
+  event: string
+  attempt: number
+  at: string
+  status_code?: number
+  error?: string
+  duration_ms?: number
+}

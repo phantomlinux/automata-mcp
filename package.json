@@ -20,6 +20,7 @@
     "test:telegram-search": "node --test apps/web/test/telegram-search.test.mjs",
     "test:interactive": "node --test apps/web/test/whatsapp-interactive.test.mjs",
     "test:jid": "node --test apps/web/test/chat-jid.test.mjs",
+    "test:webhooks": "node --test apps/web/test/message-webhooks.test.mjs",
     "bridge:dev": "pnpm --filter telegram-bridge dev",
     "bridge:typecheck": "pnpm --filter telegram-bridge typecheck",
     "cloud:dev": "pnpm --filter cloud dev",

@@ -1,0 +1,294 @@
+// Checks for outbound message webhooks' pure half
+// (server/utils/message-webhook-core.ts): which Evolution deliveries become
+// hints, Standard Webhooks signing, retry arithmetic, body shape, allowlist,
+// header names.
+//
+//   pnpm test:webhooks
+//
+// Node loads the .ts module directly (type stripping, Node >= 22.18); it
+// imports nothing but node:crypto, for this reason.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import {
+  extractMessageHints,
+  signWebhook,
+  verifyWebhook,
+  mintSigningSecret,
+  retryDelayMs,
+  isRetryableStatus,
+  buildHintBody,
+  allowlistAdmits,
+  validateHeaderName,
+  MAX_DELIVERY_ATTEMPTS,
+  DEBOUNCE_MS,
+  WEBHOOK_RATE_PER_MINUTE,
+  DELIVERY_DEADLINE_MS,
+  LEASE_MS,
+} from '../server/utils/message-webhook-core.ts'
+
+const NOW = Date.UTC(2026, 11, 9, 12, 0, 0)
+const nowSec = Math.floor(NOW / 1000)
+
+const msg = (over = {}, key = {}) => ({
+  key: { remoteJid: '5511999999999@s.whatsapp.net', fromMe: false, id: 'ABC', ...key },
+  pushName: 'Someone',
+  message: { conversation: 'secret text' },
+  messageType: 'conversation',
+  messageTimestamp: nowSec - 5,
+  ...over,
+})
+const upsert = (data, event = 'messages.upsert') => ({ event, instance: 'inst-1', data })
+
+// ── extractMessageHints ─────────────────────────────────────────────────────
+
+test('messages.upsert yields one hint for the chat', () => {
+  const out = extractMessageHints(upsert(msg()), NOW)
+  assert.equal(out.instance, 'inst-1')
+  assert.equal(out.hints.length, 1)
+  const [h] = out.hints
+  assert.equal(h.chatJid, '5511999999999@s.whatsapp.net')
+  assert.equal(h.count, 1)
+  assert.equal(h.messageAt, new Date((nowSec - 5) * 1000).toISOString())
+})
+
+test('MESSAGES_UPSERT spelling is accepted', () => {
+  assert.equal(extractMessageHints(upsert(msg(), 'MESSAGES_UPSERT'), NOW).hints.length, 1)
+})
+
+test('messages.set / MESSAGES_SET and other events are ignored', () => {
+  for (const event of ['messages.set', 'MESSAGES_SET', 'connection.update', 'messages.update', '', undefined]) {
+    assert.equal(extractMessageHints({ event, instance: 'inst-1', data: msg() }, NOW), undefined, String(event))
+  }
+})
+
+test('non-object payload or missing instance is undefined', () => {
+  assert.equal(extractMessageHints(null, NOW), undefined)
+  assert.equal(extractMessageHints('x', NOW), undefined)
+  assert.equal(extractMessageHints({ event: 'messages.upsert', data: msg() }, NOW), undefined)
+  assert.equal(extractMessageHints({ event: 'messages.upsert', instance: '  ', data: msg() }, NOW), undefined)
+})
+
+test('fromMe is skipped', () => {
+  assert.deepEqual(extractMessageHints(upsert(msg({}, { fromMe: true })), NOW).hints, [])
+})
+
+test('status@broadcast, other broadcasts and newsletters are skipped', () => {
+  for (const jid of ['status@broadcast', '123@broadcast', '1203630@newsletter']) {
+    assert.deepEqual(extractMessageHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], jid)
+  }
+})
+
+test('missing, malformed or overlong remoteJid is skipped', () => {
+  for (const jid of [undefined, '', 'no-at', 'a@b@c', 'a b@c', `${'1'.repeat(200)}@lid`, 42]) {
+    assert.deepEqual(extractMessageHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], String(jid))
+  }
+  assert.deepEqual(extractMessageHints(upsert({ message: {} }), NOW).hints, [])
+})
+
+test('control records are skipped by type or by payload', () => {
+  const cases = [
+    msg({ messageType: 'protocolMessage', message: { protocolMessage: { type: 0 } } }),
+    msg({ messageType: 'reactionMessage', message: { reactionMessage: { text: '👍' } } }),
+    msg({ messageType: 'senderKeyDistributionMessage' }),
+    // Baileys typed by the first key; the payload says reaction.
+    msg({ messageType: 'messageContextInfo', message: { messageContextInfo: {}, reactionMessage: { text: '👍' } } }),
+    msg({ messageType: undefined, message: { protocolMessage: {} } }),
+  ]
+  for (const c of cases) assert.deepEqual(extractMessageHints(upsert(c), NOW).hints, [], JSON.stringify(c.message))
+})
+
+test('content beside a control key is not a control record', () => {
+  const m = msg({ messageType: 'conversation', message: { conversation: 'hi', senderKeyDistributionMessage: {} } })
+  assert.equal(extractMessageHints(upsert(m), NOW).hints.length, 1)
+})
+
+test('stale timestamps are skipped; missing timestamp = now', () => {
+  const stale = nowSec - 24 * 3600 - 60
+  assert.deepEqual(extractMessageHints(upsert(msg({ messageTimestamp: stale })), NOW).hints, [])
+  const fresh = extractMessageHints(upsert(msg({ messageTimestamp: undefined })), NOW).hints
+  assert.equal(fresh[0].messageAt, new Date(NOW).toISOString())
+})
+
+test('timestamp as string and as {low, high}', () => {
+  const s = extractMessageHints(upsert(msg({ messageTimestamp: String(nowSec - 10) })), NOW).hints[0]
+  assert.equal(s.messageAt, new Date((nowSec - 10) * 1000).toISOString())
+  const l = extractMessageHints(upsert(msg({ messageTimestamp: { low: nowSec - 20, high: 0, unsigned: true } })), NOW).hints[0]
+  assert.equal(l.messageAt, new Date((nowSec - 20) * 1000).toISOString())
+  const staleLong = extractMessageHints(upsert(msg({ messageTimestamp: { low: 1000, high: 0 } })), NOW).hints
+  assert.deepEqual(staleLong, [])
+})
+
+test('future timestamps are clamped to now', () => {
+  const h = extractMessageHints(upsert(msg({ messageTimestamp: nowSec + 3600 })), NOW).hints[0]
+  assert.equal(h.messageAt, new Date(NOW).toISOString())
+})
+
+test('a burst of 50 in one chat collapses to one hint with count 50', () => {
+  const data = Array.from({ length: 50 }, (_, i) => msg({ messageTimestamp: nowSec - 100 + i }, { id: `m${i}` }))
+  const { hints } = extractMessageHints(upsert(data), NOW)
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].count, 50)
+  assert.equal(hints[0].firstMessageAt, new Date((nowSec - 100) * 1000).toISOString())
+  assert.equal(hints[0].messageAt, new Date((nowSec - 51) * 1000).toISOString())
+})
+
+test('array payload spanning chats gives one hint per chat, filters per item', () => {
+  const data = [
+    msg({}, { remoteJid: 'a@s.whatsapp.net' }),
+    msg({}, { remoteJid: 'b@g.us' }),
+    msg({}, { remoteJid: 'a@s.whatsapp.net' }),
+    msg({}, { remoteJid: 'c@s.whatsapp.net', fromMe: true }),
+    'junk',
+    null,
+  ]
+  const { hints } = extractMessageHints(upsert(data), NOW)
+  assert.deepEqual(hints.map(h => [h.chatJid, h.count]), [['a@s.whatsapp.net', 2], ['b@g.us', 1]])
+})
+
+test('array is capped at 500 items', () => {
+  const data = Array.from({ length: 800 }, () => msg())
+  assert.equal(extractMessageHints(upsert(data), NOW).hints[0].count, 500)
+})
+
+test('remoteJidAlt carried when well-formed', () => {
+  const h = extractMessageHints(upsert(msg({}, { remoteJid: '7997@lid', remoteJidAlt: '5511@s.whatsapp.net' })), NOW).hints[0]
+  assert.equal(h.chatJidAlt, '5511@s.whatsapp.net')
+  const bad = extractMessageHints(upsert(msg({}, { remoteJidAlt: 'nope' })), NOW).hints[0]
+  assert.equal('chatJidAlt' in bad, false)
+})
+
+test('hints carry no content', () => {
+  const s = JSON.stringify(extractMessageHints(upsert(msg()), NOW))
+  assert.ok(!s.includes('secret text'))
+  assert.ok(!s.includes('Someone'))
+})
+
+// ── signing ─────────────────────────────────────────────────────────────────
+
+test('minted secret is whsec_ + 32 bytes base64, unique', () => {
+  const a = mintSigningSecret()
+  assert.match(a, /^whsec_[A-Za-z0-9+/]+=*$/)
+  assert.equal(Buffer.from(a.slice(6), 'base64').length, 32)
+  assert.notEqual(a, mintSigningSecret())
+})
+
+test('known-answer signature, computed independently', () => {
+  const key = Buffer.alloc(32, 7)
+  const secret = `whsec_${key.toString('base64')}`
+  const body = '{"a":1}'
+  const expected = createHmac('sha256', key).update(`msg_1.1700000000.${body}`).digest('base64')
+  assert.equal(signWebhook(secret, 'msg_1', 1700000000, body), `v1,${expected}`)
+})
+
+test('Standard Webhooks published example', () => {
+  // From the spec's reference test vectors.
+  const secret = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
+  const sig = signWebhook(secret, 'msg_p5jXN8AQM9LWM0D4loKWxJek', 1614265330, '{"test": 2432232314}')
+  assert.equal(sig, 'v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=')
+})
+
+test('sign/verify round trip and refusals', () => {
+  const secret = mintSigningSecret()
+  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: 'a@lid', since: 's', until: 'u', count: 1, timestamp: nowSec })
+  const headers = { id: 'e1', timestamp: String(nowSec), signature: signWebhook(secret, 'e1', nowSec, body) }
+  assert.equal(verifyWebhook(secret, headers, body, nowSec), true)
+  assert.equal(verifyWebhook(secret, headers, body + ' ', nowSec), false, 'tampered body')
+  assert.equal(verifyWebhook(secret, { ...headers, id: 'e2' }, body, nowSec), false, 'other id')
+  assert.equal(verifyWebhook(mintSigningSecret(), headers, body, nowSec), false, 'wrong secret')
+  assert.equal(verifyWebhook(secret, headers, body, nowSec + 301), false, 'stale')
+  assert.equal(verifyWebhook(secret, headers, body, nowSec - 301), false, 'future')
+  assert.equal(verifyWebhook(secret, headers, body, nowSec + 300), true, 'at tolerance')
+  assert.equal(verifyWebhook(secret, { ...headers, timestamp: 'abc' }, body, nowSec), false)
+  assert.equal(verifyWebhook(secret, { ...headers, signature: 'v1,short' }, body, nowSec), false)
+})
+
+test('verify accepts any of several signatures', () => {
+  const secret = mintSigningSecret()
+  const good = signWebhook(secret, 'e', nowSec, 'b')
+  const other = signWebhook(mintSigningSecret(), 'e', nowSec, 'b')
+  const headers = { id: 'e', timestamp: String(nowSec), signature: `v2,xyz ${other} ${good}` }
+  assert.equal(verifyWebhook(secret, headers, 'b', nowSec), true)
+  assert.equal(verifyWebhook(secret, { ...headers, signature: `${other} v2,${good.slice(3)}` }, 'b', nowSec), false)
+})
+
+// ── retries ─────────────────────────────────────────────────────────────────
+
+test('backoff doubles from 15 s, monotonic, capped at 30 min', () => {
+  const mid = () => 0.5
+  assert.equal(retryDelayMs(1, mid), 15_000)
+  assert.equal(retryDelayMs(2, mid), 30_000)
+  let prev = 0
+  for (let n = 1; n <= 20; n++) {
+    const d = retryDelayMs(n, mid)
+    assert.ok(d >= prev, `attempt ${n}`)
+    assert.ok(d <= 30 * 60_000)
+    prev = d
+  }
+  assert.equal(retryDelayMs(20, mid), 30 * 60_000)
+  assert.equal(retryDelayMs(0, mid), 15_000)
+})
+
+test('jitter stays within ±20% and under the cap', () => {
+  assert.equal(retryDelayMs(1, () => 0), 12_000)
+  assert.equal(retryDelayMs(1, () => 1), 18_000)
+  assert.equal(retryDelayMs(30, () => 1), 30 * 60_000)
+  assert.equal(retryDelayMs(30, () => 0), 24 * 60_000)
+  for (let i = 0; i < 200; i++) {
+    const d = retryDelayMs(3)
+    assert.ok(d >= 48_000 && d <= 72_000)
+  }
+})
+
+test('retryable statuses', () => {
+  for (const s of [408, 425, 429, 500, 502, 503, 504, 599]) assert.equal(isRetryableStatus(s), true, String(s))
+  for (const s of [200, 301, 302, 400, 401, 403, 404, 410, 413, 422]) assert.equal(isRetryableStatus(s), false, String(s))
+})
+
+test('constants', () => {
+  assert.equal(MAX_DELIVERY_ATTEMPTS, 6)
+  assert.equal(DEBOUNCE_MS, 10_000)
+  assert.equal(WEBHOOK_RATE_PER_MINUTE, 30)
+  assert.equal(DELIVERY_DEADLINE_MS, 10_000)
+  assert.equal(LEASE_MS, 60_000)
+  assert.ok(LEASE_MS > DELIVERY_DEADLINE_MS)
+})
+
+// ── body ────────────────────────────────────────────────────────────────────
+
+test('hint body: fixed shape, no content keys', () => {
+  const input = { eventId: 'e1', connectionId: 'c1', chatJid: 'a@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec }
+  const parsed = JSON.parse(buildHintBody({ ...input, message: 'leak', text: 'leak', pushName: 'leak' }))
+  assert.deepEqual(Object.keys(parsed).sort(), ['chatJid', 'connectionId', 'count', 'eventId', 'hint', 'since', 'timestamp', 'type', 'until'])
+  assert.equal(parsed.type, 'whatsapp.messages.new')
+  assert.equal(parsed.count, 3)
+  for (const k of ['message', 'text', 'pushName']) assert.equal(k in parsed, false)
+  assert.match(parsed.hint, /read-messages/)
+  assert.match(parsed.hint, /chatJid/)
+  // Fixed text: the same whatever the event.
+  assert.equal(JSON.parse(buildHintBody({ ...input, chatJid: 'other@g.us' })).hint, parsed.hint)
+})
+
+// ── allowlist ───────────────────────────────────────────────────────────────
+
+test('allowlist', () => {
+  assert.equal(allowlistAdmits(null, 'a@lid'), true)
+  assert.equal(allowlistAdmits(undefined, 'a@lid'), true)
+  assert.equal(allowlistAdmits([], 'a@lid'), false)
+  assert.equal(allowlistAdmits(['a@lid'], 'a@lid'), true)
+  assert.equal(allowlistAdmits(['5511@s.whatsapp.net'], 'a@lid', '5511@s.whatsapp.net'), true)
+  assert.equal(allowlistAdmits(['5511@s.whatsapp.net'], 'a@lid'), false)
+  assert.equal(allowlistAdmits(['A@lid'], 'a@lid'), false, 'literal, case-sensitive')
+})
+
+// ── header names ────────────────────────────────────────────────────────────
+
+test('header names', () => {
+  for (const ok of ['Authorization', 'X-Api-Key', 'x_token', 'a!#$%&\'*+-.^_`|~9']) assert.equal(validateHeaderName(ok), undefined, ok)
+  for (const bad of ['', 'X Api', 'X:Api', 'X-Ä', 'a'.repeat(65), 'x\r\ny']) assert.equal(typeof validateHeaderName(bad), 'string', bad)
+  for (const reserved of ['Host', 'content-length', 'Content-Type', 'Transfer-Encoding', 'Connection', 'Webhook-Id', 'webhook-timestamp', 'WEBHOOK-SIGNATURE', 'User-Agent', 'Upgrade']) {
+    assert.equal(typeof validateHeaderName(reserved), 'string', reserved)
+  }
+  assert.equal(validateHeaderName('a'.repeat(64)), undefined)
+})

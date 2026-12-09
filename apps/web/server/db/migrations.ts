@@ -1044,4 +1044,96 @@ export const APP_MIGRATIONS: AppMigration[] = [
         WHERE type = 'org.created';
     `,
   },
+  {
+    name: '0034_message_webhooks',
+    sql: /* sql */ `
+      -- Outbound "new WhatsApp messages" hints (#381, docs/plans/message-webhooks.md).
+      -- One webhook per connector token, not per connection: scope, revocation,
+      -- expiry, holder and assignment all live on the token, and the agent the
+      -- hint wakes reads with that token. Delivery re-runs the token's MCP
+      -- authorization, so the rule stays in one place. Both FKs cascade: a
+      -- revoked-and-deleted token or a deleted connection stops delivery with it.
+      --
+      -- auth_header_value and signing_secret are secrets, plain columns like
+      -- instances.api_key, never projected to the UI after creation.
+      -- chat_allowlist NULL = every chat the token reaches; a list only narrows.
+      CREATE TABLE app.message_webhooks (
+        token_id          text PRIMARY KEY REFERENCES app.mcp_tokens (id) ON DELETE CASCADE,
+        instance          text NOT NULL REFERENCES app.instances (id) ON DELETE CASCADE,
+        url               text NOT NULL CHECK (length(url) <= 2000),
+        auth_header_name  text NOT NULL DEFAULT '' CHECK (length(auth_header_name) <= 64),
+        auth_header_value text NOT NULL DEFAULT '' CHECK (length(auth_header_value) <= 4096),
+        signing_secret    text NOT NULL CHECK (signing_secret LIKE 'whsec_%'),
+        chat_allowlist    jsonb,
+        enabled           boolean NOT NULL DEFAULT true,
+        created_by        text REFERENCES app.users (id) ON DELETE SET NULL,
+        created           timestamptz NOT NULL DEFAULT now(),
+        updated           timestamptz NOT NULL DEFAULT now()
+      );
+      -- Which connections need MESSAGES_UPSERT registered on Evolution.
+      CREATE INDEX message_webhooks_instance ON app.message_webhooks (instance) WHERE enabled;
+
+      -- Outbox and delivery log in one: a row is one hint about one chat. Its
+      -- id is the event id the receiver dedupes on, so a retry resends it.
+      -- lease_until is claimed by conditional UPDATE / SKIP LOCKED like
+      -- whatsapp_group_scans; NULL is free (not '-infinity', which the pool's
+      -- timestamp transform cannot turn into an ISO string). lease_owner fences
+      -- the finishing write, so an expired lease's late result can't land.
+      -- chat_jid_alt is the payload's remoteJidAlt, kept only so the
+      -- allowlist can match either form; scope stays the literal chat_jid.
+      CREATE TABLE app.message_webhook_events (
+        id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        webhook          text NOT NULL REFERENCES app.message_webhooks (token_id) ON DELETE CASCADE,
+        chat_jid         text NOT NULL CHECK (length(chat_jid) <= 200),
+        chat_jid_alt     text CHECK (length(chat_jid_alt) <= 200),
+        first_message_at timestamptz NOT NULL,
+        last_message_at  timestamptz NOT NULL,
+        message_count    integer NOT NULL DEFAULT 1 CHECK (message_count >= 1),
+        status           text NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending', 'delivering', 'delivered', 'failed', 'dropped')),
+        attempts         integer NOT NULL DEFAULT 0,
+        due_at           timestamptz NOT NULL,
+        lease_until      timestamptz,
+        lease_owner      text,
+        last_status      integer,
+        last_error       text CHECK (length(last_error) <= 500),
+        delivered_at     timestamptz,
+        -- When a worker last claimed it. Enqueue spaces a chat's next hint at
+        -- least the debounce window after this, so one chat yields at most one
+        -- hint per window even while the previous one is still in flight.
+        claimed_at       timestamptz,
+        created          timestamptz NOT NULL DEFAULT now()
+      );
+      -- Coalescing: while a chat's hint is still pending, new messages fold
+      -- into it (ON CONFLICT … DO UPDATE count + 1) instead of a second row.
+      -- Once claimed (delivering) a new message starts a fresh pending row.
+      CREATE UNIQUE INDEX message_webhook_events_pending
+        ON app.message_webhook_events (webhook, chat_jid) WHERE status = 'pending';
+      -- The worker's claim: due rows, plus delivering rows whose lease lapsed.
+      CREATE INDEX message_webhook_events_due
+        ON app.message_webhook_events (due_at) WHERE status IN ('pending', 'delivering');
+      -- Per-webhook rate cap counts deliveries in the last minute.
+      CREATE INDEX message_webhook_events_delivered
+        ON app.message_webhook_events (webhook, delivered_at) WHERE delivered_at IS NOT NULL;
+      -- Enqueue's spacing read: the chat's latest claim.
+      CREATE INDEX message_webhook_events_claimed
+        ON app.message_webhook_events (webhook, chat_jid, claimed_at) WHERE claimed_at IS NOT NULL;
+      -- Delivery history page and pruning.
+      CREATE INDEX message_webhook_events_webhook_created
+        ON app.message_webhook_events (webhook, created DESC);
+
+      -- One row per POST tried, for the deliveries view. status_code NULL =
+      -- no answer (refused address, timeout, network error).
+      CREATE TABLE app.message_webhook_attempts (
+        id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        event       uuid NOT NULL REFERENCES app.message_webhook_events (id) ON DELETE CASCADE,
+        attempt     integer NOT NULL,
+        at          timestamptz NOT NULL DEFAULT now(),
+        status_code integer,
+        error       text CHECK (length(error) <= 500),
+        duration_ms integer
+      );
+      CREATE INDEX message_webhook_attempts_event ON app.message_webhook_attempts (event, attempt);
+    `,
+  },
 ]

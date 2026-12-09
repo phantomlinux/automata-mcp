@@ -60,6 +60,7 @@ pnpm test:telegram-bridges  # which Telegram bridges are the deployment's (node 
 pnpm test:telegram-search   # Telegram search-term classification + CJK class = migration 0010 (node --test)
 pnpm test:interactive # WhatsApp buttons/list/template text in reads (node --test)
 pnpm test:jid         # WhatsApp read/search/media-download refuse a bare number as jid (node --test)
+pnpm test:webhooks    # message webhooks: hint extraction, signing, backoff, body shape (node --test)
 pnpm build            # production build -> apps/web/.output/
 pnpm listings:check   # directory listings agree with package.json version + tool names
 pnpm release:version X.Y.Z   # write version into package.json + every listing
@@ -68,7 +69,7 @@ pnpm cloud:crm-backfill      # one-off Brevo upsert of every user (hosted)
 pnpm services:down / :logs / :ps
 ```
 
-Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` + `pnpm test:telegram-bridges` + `pnpm test:telegram-search` + `pnpm test:interactive` + `pnpm test:jid` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options, the attempt log, the bridge list, the Telegram search terms, the interactive-message text and the chat id check, nothing else) only automated checks.
+Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` + `pnpm test:telegram-bridges` + `pnpm test:telegram-search` + `pnpm test:interactive` + `pnpm test:jid` + `pnpm test:webhooks` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options, the attempt log, the bridge list, the Telegram search terms, the interactive-message text, the chat id check and the message webhooks' pure half, nothing else) only automated checks.
 
 ## Environment
 
