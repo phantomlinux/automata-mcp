@@ -1075,7 +1075,7 @@ export const APP_MIGRATIONS: AppMigration[] = [
 
       -- Outbox and delivery log in one: a row is one hint about one chat. Its
       -- id is the event id the receiver dedupes on, so a retry resends it.
-      -- lease_until is claimed by conditional UPDATE / SKIP LOCKED like
+      -- lease_until is claimed by a conditional UPDATE (serialized by an advisory lock) like
       -- whatsapp_group_scans; NULL is free (not '-infinity', which the pool's
       -- timestamp transform cannot turn into an ISO string). lease_owner fences
       -- the finishing write, so an expired lease's late result can't land.

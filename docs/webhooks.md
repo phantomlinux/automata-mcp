@@ -225,8 +225,9 @@ delivery**:
 
 ## Running several replicas
 
-Every web replica runs the delivery worker. A notice is claimed with
-`FOR UPDATE SKIP LOCKED` under a 60-second lease, and every write that finishes
+Every web replica runs the delivery worker. A notice is claimed under a
+transaction advisory lock (claims from all replicas run one at a time, which is
+also what keeps the per-webhook cap exact) with a 60-second lease, and every write that finishes
 it is fenced on that lease, so two replicas never deliver one notice at the same
 time and a replica that died mid-delivery is taken over when its lease lapses.
 That makes delivery **at-least-once**: a crash after the receiver answered but

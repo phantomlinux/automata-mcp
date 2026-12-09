@@ -14,7 +14,7 @@ instances.webhook_url/... columns, its own chat allowlist as the scope, Redis li
 - Second definition of "which chats" next to token scope -> drift; nothing ties delivery to a live credential, so revoke/unassign doesn't stop it unless re-implemented.
 - Redis is optional in this repo (cache only, "anything that must be right = app DB"). Rejected.
 
-## Shape B (chosen): per-TOKEN webhook, Postgres outbox with SKIP LOCKED claims
+## Shape B (chosen): per-TOKEN webhook, Postgres outbox with serialized, leased claims
 Why per token: scope (chat_jids, tools), revocation, expiry, holder membership, assignment all live on the token, and the woken agent reads with that token. Delivery re-runs exactly the resolveMcpAuth decision for that token id -> one rule, one place.
 
 ### Data model (migration 0034_message_webhooks)
@@ -32,7 +32,7 @@ app.message_webhook_attempts (attempt log): event, attempt, at, status_code, err
 
 ### Modules
 - utils/message-webhook-core.ts  (import-free, unit tested): extractHints(payload) [event filter, fromMe/status/broadcast/newsletter/protocol filters, stale filter], signPayload/verifySignature (Standard Webhooks: webhook-id/-timestamp/-signature v1,base64 HMAC-SHA256 of `${id}.${ts}.${body}`), backoffMs(attempt), isRetryableStatus, buildHintBody, allowlist matching, validation of header names.
-- utils/message-webhooks.ts  (Nuxt side): config CRUD, enqueueMessageHints(instanceName, hints) (one INSERT..SELECT..ON CONFLICT per hint), claimDue(owner,n) (FOR UPDATE SKIP LOCKED + lease), deliverOne (re-auth token via shared authorize, chat scope, tool scope read-messages, limit refusal, assertPublicUrl + pinned POST, no redirects, deadline), finalize fenced by lease_owner, prune.
+- utils/message-webhooks.ts  (Nuxt side): config CRUD, enqueueMessageHints(instanceName, hints) (one INSERT..SELECT..ON CONFLICT per hint), claim (advisory-locked UPDATE with per-webhook budget + lease; changed from SKIP LOCKED after review showed the rate cap raced), deliverOne (re-auth token via shared authorize, chat scope, tool scope read-messages, limit refusal, assertPublicUrl + pinned POST, no redirects, deadline), finalize fenced by lease_owner, prune.
 - mcp-auth.ts: extract token-facts load + authorization into authorizeTokenRecord() used by resolveMcpAuth and by delivery (no last_used_at write on delivery).
 - plugins/message-webhooks.ts: per-process loop (every 2 s + kick after enqueue), stops on close.
 - tasks/webhooks/prune.ts daily.
@@ -42,7 +42,7 @@ app.message_webhook_attempts (attempt log): event, attempt, at, status_code, err
 ### Delivery flow
 Evolution MESSAGES_UPSERT -> evolution.post.ts (secret check as today) -> extractHints -> enqueue (pending row per (webhook,chat), due = now + DEBOUNCE, count++ while pending) -> ack 200 always.
 MESSAGES_SET / anything else -> ignored.
-Worker: claim due rows (SKIP LOCKED, lease 60 s) -> per-webhook rate cap check -> authorize token live -> scope/allowlist re-check (fail = dropped, logged) -> assertPublicUrl at delivery + pinned dial -> POST signed body with configured auth header -> 2xx delivered | retryable (5xx/408/429/network) -> pending with due = now + backoff (cap attempts) | else failed. Each attempt logged.
+Worker: claim due rows under a transaction advisory lock (claims serialized across replicas; per-webhook budget = 30/min minus attempts in the last 60 s minus in-flight), lease 60 s -> authorize token live -> scope/allowlist re-check (fail = dropped, logged) -> assertPublicUrl at delivery + pinned dial -> POST signed body with configured auth header -> 2xx delivered | retryable (5xx/408/429/network) -> pending with due = now + backoff (cap attempts) | else failed. Each attempt logged.
 Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, until, count, timestamp, hint}. No content, no pushName.
 
 ### Decisions
