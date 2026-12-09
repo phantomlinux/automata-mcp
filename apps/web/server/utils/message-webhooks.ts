@@ -1093,6 +1093,11 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
 
 let heldExpiredAt = 0
 
+/** For tests: forget the last expiry pass, so the next call runs. */
+export function resetHeldExpiryThrottleForTests(): void {
+  heldExpiredAt = 0
+}
+
 /**
  * Without the secret: drop rows held past `HELD_EXPIRY`, one UPDATE, at most
  * once a minute per process. Held rather than dropped at once, so a secret set
