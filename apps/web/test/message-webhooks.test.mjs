@@ -27,6 +27,10 @@ import {
   MAX_DELIVERY_ATTEMPTS,
   DEBOUNCE_MS,
   WEBHOOK_RATE_PER_MINUTE,
+  CONNECTION_RATE_PER_MINUTE,
+  DEFAULT_WEBHOOKS_PER_ORG,
+  DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
+  webhookLimit,
   DELIVERY_DEADLINE_MS,
   DELIVERY_WORK_DEADLINE_MS,
   DELIVERY_FINISH_MARGIN_MS,
@@ -345,10 +349,27 @@ test('retryable statuses', () => {
   for (const s of [200, 301, 302, 400, 401, 403, 404, 410, 413, 422]) assert.equal(isRetryableStatus(s), false, String(s))
 })
 
+test('webhook count limits from runtime config', () => {
+  assert.equal(webhookLimit(undefined, 10), 10)
+  assert.equal(webhookLimit('', 10), 10)
+  assert.equal(webhookLimit('  ', 10), 10)
+  assert.equal(webhookLimit('25', 10), 25)
+  assert.equal(webhookLimit(25, 10), 25)
+  assert.equal(webhookLimit('2.9', 10), 2)
+  // 0 = no limit, as for the /mcp budgets.
+  assert.equal(webhookLimit('0', 10), 0)
+  // A typo or a negative must not lift the cap.
+  assert.equal(webhookLimit('ten', 10), 10)
+  assert.equal(webhookLimit('-1', 10), 10)
+})
+
 test('constants', () => {
   assert.equal(MAX_DELIVERY_ATTEMPTS, 6)
   assert.equal(DEBOUNCE_MS, 10_000)
   assert.equal(WEBHOOK_RATE_PER_MINUTE, 30)
+  assert.equal(CONNECTION_RATE_PER_MINUTE, 30)
+  assert.equal(DEFAULT_WEBHOOKS_PER_ORG, 10)
+  assert.equal(DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION, 3)
   assert.equal(DELIVERY_DEADLINE_MS, 10_000)
   assert.equal(LEASE_MS, 60_000)
   assert.ok(LEASE_MS > DELIVERY_DEADLINE_MS)

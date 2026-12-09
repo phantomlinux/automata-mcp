@@ -16,6 +16,26 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 export const DEBOUNCE_MS = 10_000
 /** Per-webhook cap on deliveries, so a busy account can't flood a receiver. */
 export const WEBHOOK_RATE_PER_MINUTE = 30
+/**
+ * Per-connection cap on deliveries, across every token's webhook on it: the
+ * per-webhook cap alone multiplies with the number of tokens.
+ */
+export const CONNECTION_RATE_PER_MINUTE = WEBHOOK_RATE_PER_MINUTE
+/** Default for `NUXT_MESSAGE_WEBHOOKS_PER_ORG`: webhooks per organization. */
+export const DEFAULT_WEBHOOKS_PER_ORG = 10
+/** Default for `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION`: enabled webhooks per connection. */
+export const DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION = 3
+
+/**
+ * A count limit from runtime config. Blank or unparseable = `fallback` (a typo
+ * must not lift it); 0 = no limit, as for the /mcp rate budgets.
+ */
+export function webhookLimit(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback
+  return Math.floor(parsed)
+}
 /** Whole POST, body included (user-chosen server; same reason as deadline.ts). */
 export const DELIVERY_DEADLINE_MS = 10_000
 /**

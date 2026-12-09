@@ -30,7 +30,8 @@ export default defineEventHandler(async (event) => {
       statusMessage: 'Only an organization admin or the member who created this connection can set up a token\'s webhook.',
     })
   }
-  assertTokenTakesWebhook(token)
 
+  // Refuses dead tokens and saves over the caps itself (it knows whether the
+  // save leaves the webhook on).
   return await upsertMessageWebhook(token, parsed, actor.user.id)
 })

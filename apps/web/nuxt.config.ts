@@ -173,6 +173,12 @@ export default defineNuxtConfig({
     mcpRateTokenPerMinute: '120',
     mcpRateOrgPerMinute: '600',
     mcpRateExpensivePerMinute: '30',
+    // Outbound message webhooks (#381): how many an organization may have, and
+    // how many may be on at once per connection (each one on a connection is
+    // another POST per hint). 0 = no limit. Defaults in
+    // server/utils/message-webhook-core.ts; see docs/webhooks.md "Limits".
+    messageWebhooksPerOrg: '10',
+    messageWebhooksPerConnection: '3',
     // Optional Redis for state that should hold across replicas — those
     // budgets, and the short-lived caches in shared-cache.ts (chat listing,
     // history setting). Set on the hosted offering; unset, both are kept

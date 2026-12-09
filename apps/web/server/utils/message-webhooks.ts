@@ -9,7 +9,10 @@ import {
   admitChat,
   allowlistAdmits,
   buildHintBody,
+  CONNECTION_RATE_PER_MINUTE,
   DEBOUNCE_MS,
+  DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
+  DEFAULT_WEBHOOKS_PER_ORG,
   DELIVERY_DEADLINE_MS,
   DELIVERY_FINISH_MARGIN_MS,
   DELIVERY_WORK_DEADLINE_MS,
@@ -23,6 +26,7 @@ import {
   signWebhook,
   validateHeaderName,
   WEBHOOK_RATE_PER_MINUTE,
+  webhookLimit,
 } from './message-webhook-core'
 
 /**
@@ -36,7 +40,8 @@ import {
  * messages in that chat fold into it until it is first claimed, never after
  * (a retry resends its id unchanged). A per-process worker
  * claims due rows under a lease — claims serialized across replicas by an
- * advisory lock, which is also where the per-webhook rate cap is spent — so
+ * advisory lock, which is also where the per-webhook and per-connection rate
+ * caps are spent — so
  * replicas share the queue without delivering one row twice at once.
  *
  * **Payload = hint, live read = fact, twice over.** Evolution's delivery is
@@ -78,6 +83,11 @@ const MAX_RESPONSE_BYTES = 64 * 1024
  * fixed, distinct from app-db.ts' migration key and signup-policy.ts' one.
  */
 const CLAIM_LOCK = '7204118533901381'
+/**
+ * Namespace for the per-org `pg_advisory_xact_lock` around a save's cap
+ * count + write: hashed with the org id, so orgs don't wait on each other.
+ */
+const ORG_LOCK_PREFIX = 'message-webhooks:org:'
 /**
  * Evolution's `MESSAGES_UPSERT` delivery waits at most this long for the
  * enqueue. A stuck app DB must not hold Evolution's webhook call open: it
@@ -171,11 +181,70 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
 
 /**
  * 422 for a token that can't carry a webhook: revoked, or a request no manager
- * approved. Either would only ever drop its hints.
+ * approved. Either would only ever drop its hints. With `enabling` (the save
+ * leaves it on), also an expired token; turning one off stays allowed.
  */
-export function assertTokenTakesWebhook(token: AppMcpToken): void {
+export function assertTokenTakesWebhook(token: AppMcpToken, opts: { enabling?: boolean } = {}): void {
   if (token.revoked) invalid('This token is revoked; its webhook can no longer deliver.')
   if (isPendingRequest(token)) invalid('This token is still awaiting approval.')
+  if (opts.enabling && token.expires_at && Date.parse(token.expires_at) <= Date.now()) {
+    invalid('This token has expired.')
+  }
+}
+
+/** Configured caps; 0 = none. */
+function webhookCaps(): { perOrg: number, perConnection: number } {
+  const config = useRuntimeConfig()
+  return {
+    perOrg: webhookLimit(config.messageWebhooksPerOrg, DEFAULT_WEBHOOKS_PER_ORG),
+    perConnection: webhookLimit(config.messageWebhooksPerConnection, DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION),
+  }
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/**
+ * The caps, read and decided inside the caller's transaction after it took the
+ * org lock, so two saves can't both pass at limit − 1. Counted over webhooks on
+ * live tokens only: a revoked or expired token's webhook can never deliver or
+ * be turned on again, and must not hold a slot.
+ */
+async function assertWithinCaps(
+  tx: Db,
+  token: AppMcpToken,
+  instance: AppInstance,
+  input: MessageWebhookInput,
+): Promise<void> {
+  const caps = webhookCaps()
+  const [existing] = await tx<{ enabled: boolean }[]>`
+    SELECT enabled FROM app.message_webhooks WHERE token_id = ${token.id}
+  `
+  if (!existing && caps.perOrg > 0) {
+    const [row] = await tx<{ n: number }[]>`
+      SELECT count(*)::integer AS n
+      FROM app.message_webhooks w
+      JOIN app.instances i ON i.id = w.instance
+      JOIN app.mcp_tokens t ON t.id = w.token_id
+      WHERE i.org = ${instance.org}
+        AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
+    `
+    if ((row?.n ?? 0) >= caps.perOrg) {
+      invalid(`This organization already has ${plural(caps.perOrg, 'message webhook')} (the limit). Remove one first.`)
+    }
+  }
+  const turningOn = (input.enabled ?? existing?.enabled ?? true) && !existing?.enabled
+  if (turningOn && caps.perConnection > 0) {
+    const [row] = await tx<{ n: number }[]>`
+      SELECT count(*)::integer AS n
+      FROM app.message_webhooks w
+      JOIN app.mcp_tokens t ON t.id = w.token_id
+      WHERE w.instance = ${instance.id} AND w.enabled AND w.token_id <> ${token.id}
+        AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
+    `
+    if ((row?.n ?? 0) >= caps.perConnection) {
+      invalid(`This connection already has ${plural(caps.perConnection, 'webhook')} turned on (the limit). Turn one off first.`)
+    }
+  }
 }
 
 export async function getMessageWebhook(tokenId: string): Promise<AppMessageWebhook | undefined> {
@@ -251,7 +320,8 @@ function reregister(instanceId: string): void {
  * Create or change a token's webhook. The signing secret is returned only when
  * it was minted here — a new webhook, or `rotateSecret` — and is never
  * readable again. The caller has resolved the token (`resolveTokenForActor`,
- * manage) and refused revoked and pending ones.
+ * manage). Refuses revoked and pending tokens, expired ones when left on, and
+ * saves over the per-org or per-connection cap (422).
  */
 export async function upsertMessageWebhook(
   token: AppMcpToken,
@@ -273,9 +343,12 @@ export async function upsertMessageWebhook(
 
   const needsExisting = input.enabled === undefined || input.authHeader === undefined
   const existing = needsExisting ? await getMessageWebhook(token.id) : undefined
-  // Fail closed: nothing turns on without the secret. Absent `enabled` keeps
-  // the stored switch (rotation stays possible), or turns a new one on.
-  if ((input.enabled ?? !existing) && !messageWebhooksAvailable()) {
+  // Absent `enabled` keeps the stored switch (rotation stays possible), or
+  // turns a new one on.
+  const enabling = input.enabled ?? !existing
+  assertTokenTakesWebhook(token, { enabling })
+  // Fail closed: nothing turns on without the secret.
+  if (enabling && !messageWebhooksAvailable()) {
     throw createError({ statusCode: 409, statusMessage: WEBHOOK_SECRET_REQUIRED_MESSAGE })
   }
 
@@ -294,31 +367,38 @@ export async function upsertMessageWebhook(
   const secret = mintSigningSecret()
 
   const sql = await appDb()
-  // One statement, so two saves racing on a new webhook can't both insert.
-  // `xmax = 0` is true only for a row this statement inserted.
-  const [row] = await sql<(AppMessageWebhook & { inserted: boolean })[]>`
-    INSERT INTO app.message_webhooks AS w
-      (token_id, instance, url, auth_header_name, auth_header_value, signing_secret,
-       chat_allowlist, enabled, created_by)
-    VALUES (
-      ${token.id}, ${instance.id}, ${url}, ${header?.name ?? ''}, ${header?.value ?? ''}, ${secret},
-      ${allowlist ?? null}, ${input.enabled ?? true}, ${actorId}
-    )
-    ON CONFLICT (token_id) DO UPDATE SET
-      url = excluded.url,
-      auth_header_name = CASE WHEN ${header === undefined}::boolean
-        THEN w.auth_header_name ELSE excluded.auth_header_name END,
-      auth_header_value = CASE WHEN ${header === undefined}::boolean
-        THEN w.auth_header_value ELSE excluded.auth_header_value END,
-      chat_allowlist = CASE WHEN ${allowlist === undefined}::boolean
-        THEN w.chat_allowlist ELSE excluded.chat_allowlist END,
-      enabled = CASE WHEN ${input.enabled === undefined}::boolean
-        THEN w.enabled ELSE excluded.enabled END,
-      signing_secret = CASE WHEN ${input.rotateSecret === true}::boolean
-        THEN excluded.signing_secret ELSE w.signing_secret END,
-      updated = now()
-    RETURNING w.*, (xmax = 0) AS inserted
-  `
+  const row = await sql.begin(async (tx) => {
+    // Every save in the org takes this lock, so the cap counts below see every
+    // earlier save committed. One lock covers both caps: a connection's org is
+    // fixed, so there is no second lock to order.
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${ORG_LOCK_PREFIX + instance.org}, 0))`
+    await assertWithinCaps(tx, token, instance, input)
+    // `xmax = 0` is true only for a row this statement inserted.
+    const [upserted] = await tx<(AppMessageWebhook & { inserted: boolean })[]>`
+      INSERT INTO app.message_webhooks AS w
+        (token_id, instance, url, auth_header_name, auth_header_value, signing_secret,
+         chat_allowlist, enabled, created_by)
+      VALUES (
+        ${token.id}, ${instance.id}, ${url}, ${header?.name ?? ''}, ${header?.value ?? ''}, ${secret},
+        ${allowlist ?? null}, ${input.enabled ?? true}, ${actorId}
+      )
+      ON CONFLICT (token_id) DO UPDATE SET
+        url = excluded.url,
+        auth_header_name = CASE WHEN ${header === undefined}::boolean
+          THEN w.auth_header_name ELSE excluded.auth_header_name END,
+        auth_header_value = CASE WHEN ${header === undefined}::boolean
+          THEN w.auth_header_value ELSE excluded.auth_header_value END,
+        chat_allowlist = CASE WHEN ${allowlist === undefined}::boolean
+          THEN w.chat_allowlist ELSE excluded.chat_allowlist END,
+        enabled = CASE WHEN ${input.enabled === undefined}::boolean
+          THEN w.enabled ELSE excluded.enabled END,
+        signing_secret = CASE WHEN ${input.rotateSecret === true}::boolean
+          THEN excluded.signing_secret ELSE w.signing_secret END,
+        updated = now()
+      RETURNING w.*, (xmax = 0) AS inserted
+    `
+    return upserted
+  })
   if (!row) throw createError({ statusCode: 503, statusMessage: 'Could not save the webhook' })
 
   reregister(instance.id)
@@ -908,7 +988,9 @@ async function retryOrFail(
  * the last minute (`message_webhook_attempts`) minus its rows in flight (live
  * lease — claimed, not yet recorded). Rows beyond that stay `pending` for a
  * later pass; waiting is ours, not the receiver's failure, so it costs no
- * attempt. Checking per delivery instead let concurrent deliveries — in one
+ * attempt. **So is the per-connection cap** (`CONNECTION_RATE_PER_MINUTE`, same
+ * arithmetic over every webhook on the connection): per-webhook alone let N
+ * tokens on one connection send N × 30/min. Checking per delivery instead let concurrent deliveries — in one
  * process or across replicas — read the same count and all go.
  *
  * Claims are serialized by a transaction-scoped advisory lock, every replica
@@ -931,9 +1013,11 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
     await tx`SELECT pg_advisory_xact_lock(${CLAIM_LOCK}::bigint)`
     return await tx<ClaimedEvent[]>`
       WITH candidates AS (
-        SELECT id, webhook, due_at FROM app.message_webhook_events
-        WHERE (status = 'pending' AND due_at <= now())
-           OR (status = 'delivering' AND lease_until < now())
+        SELECT e.id, e.webhook, w.instance, e.due_at
+        FROM app.message_webhook_events e
+        JOIN app.message_webhooks w ON w.token_id = e.webhook
+        WHERE (e.status = 'pending' AND e.due_at <= now())
+           OR (e.status = 'delivering' AND e.lease_until < now())
       ),
       budget AS (
         SELECT w.webhook,
@@ -945,16 +1029,39 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
                AS remaining
         FROM (SELECT DISTINCT webhook FROM candidates) w
       ),
+      -- Same arithmetic per connection, over every webhook on it (disabled
+      -- ones too: their attempts were real POSTs from this connection).
+      connection_budget AS (
+        SELECT c.instance,
+               ${CONNECTION_RATE_PER_MINUTE}::integer
+               - (SELECT count(*) FROM app.message_webhook_attempts a
+                  JOIN app.message_webhooks cw ON cw.token_id = a.webhook
+                  WHERE cw.instance = c.instance AND a.at > now() - interval '60 seconds')
+               - (SELECT count(*) FROM app.message_webhook_events d
+                  JOIN app.message_webhooks cw ON cw.token_id = d.webhook
+                  WHERE cw.instance = c.instance AND d.status = 'delivering' AND d.lease_until >= now())
+               AS remaining
+        FROM (SELECT DISTINCT instance FROM candidates) c
+      ),
       ranked AS (
-        SELECT c.id, c.webhook, c.due_at,
+        SELECT c.id, c.webhook, c.instance, c.due_at,
                row_number() OVER (PARTITION BY c.webhook ORDER BY c.due_at, c.id) AS n
         FROM candidates c
       ),
-      picked AS (
-        SELECT r.id FROM ranked r
+      -- Per-connection ranking only over rows the webhook's own cap lets
+      -- through, so one webhook's backlog can't spend another's share.
+      within_webhook AS (
+        SELECT r.id, r.instance, r.due_at,
+               row_number() OVER (PARTITION BY r.instance ORDER BY r.due_at, r.id) AS n
+        FROM ranked r
         JOIN budget b ON b.webhook = r.webhook
         WHERE r.n <= b.remaining
-        ORDER BY r.due_at
+      ),
+      picked AS (
+        SELECT ww.id FROM within_webhook ww
+        JOIN connection_budget cb ON cb.instance = ww.instance
+        WHERE ww.n <= cb.remaining
+        ORDER BY ww.due_at
         LIMIT ${limit}
       )
       UPDATE app.message_webhook_events e SET

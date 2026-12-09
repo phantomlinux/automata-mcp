@@ -155,7 +155,8 @@ curl -X DELETE https://automata.example.com/api/tokens/<token id>/webhook \
 
 Refusals: 403 for someone who doesn't manage the connection, 404 for a token
 they can't see, 409 for turning a webhook on without `NUXT_WEBHOOK_SECRET`,
-422 for a revoked token, a pending request, a non-WhatsApp
+422 for a revoked token, a pending request, an expired token being turned on,
+an organization or connection at its limit (see "Limits"), a non-WhatsApp
 connection, a refused address, a bad header name (`Content-Type`, `Host`,
 `webhook-*`, `User-Agent` and hop-by-hop headers are ours) or a malformed chat id.
 
@@ -252,10 +253,11 @@ From Evolution's `messages.upsert` only. Skipped:
   with `count` saying how many; a chat produces at most one notice per 10 s even
   while the previous one is still being delivered. Only a notice that has never
   been sent gathers messages — see retries below.
-- **Cap.** At most **30 deliveries per minute per webhook**, enforced when a
+- **Caps.** At most **30 deliveries per minute per webhook**, and **30 per
+  minute per connection** across every token's webhook on it, enforced when a
   notice is picked for delivery — across every replica, not per replica. Over
-  it, a notice stays queued until a later pass has room — postponed, not
-  failed, not counted as an attempt.
+  either, a notice stays queued until a later pass has room — postponed, not
+  failed, not counted as an attempt. See "Limits".
 - **Retries.** Up to **6 attempts** per notice, waits starting at **15 s** and
   doubling (±20%), never more than **30 minutes**. Retried: no answer within
   10 s, a connection failure, `408`, `425`, `429`, any `5xx`. Not retried —
@@ -270,6 +272,28 @@ From Evolution's `messages.upsert` only. Skipped:
   reached you, and you'd rightly drop its resend as a duplicate. That new notice
   waits for the retry's back-off rather than reaching a failing receiver on a
   second timer. So deduplicating on `webhook-id` never loses messages.
+
+## Limits
+
+| Limit | Default | Setting | Enforced |
+|---|---|---|---|
+| Webhooks per organization | 10 | `NUXT_MESSAGE_WEBHOOKS_PER_ORG` | creating one (422) |
+| Webhooks turned on per connection | 3 | `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION` | creating one, or turning one on (422) |
+| Deliveries per connection | 30 / min | fixed | picking notices for delivery (postponed) |
+| Deliveries per webhook | 30 / min | fixed | picking notices for delivery (postponed) |
+
+- Both counts cover webhooks on live tokens only: one on a revoked or expired
+  token can never deliver or be turned on again, so it holds no slot.
+- Changing a webhook that already exists never counts against the per-org
+  limit; turning one off, or deleting it, is always allowed.
+- `0` = no limit; a blank or unreadable value = the default.
+- A webhook can't be turned on (or created on) for an expired token: 422
+  *"This token has expired."*
+- The per-connection cap on webhooks bounds fan-out: each webhook on a
+  connection is another POST for the same message. The per-connection rate
+  bounds what all of them together send.
+
+Plan and per-org limits are an open question for the owner.
 
 ## Where it may point
 
