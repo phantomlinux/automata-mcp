@@ -562,7 +562,6 @@ export interface AppMessageWebhookEvent {
   id: string
   webhook: string
   chat_jid: string
-  chat_jid_alt?: string
   first_message_at: string
   last_message_at: string
   message_count: number

@@ -50,4 +50,5 @@ Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, u
 - status@broadcast, *@broadcast, *@newsletter: skipped (read-messages excludes status; not conversations).
 - protocolMessage/reaction/senderKeyDistribution: skipped (control records read-messages drops).
 - messageTimestamp older than 24 h: skipped (history-like replay).
-- Chat scope: literal remoteJid, same as read-messages. Allowlist: remoteJid or payload remoteJidAlt (narrowing filter only; token scope stays literal).
+- Chat scope: literal remoteJid, same as read-messages. Allowlist: narrowing filter only; token scope stays literal. The payload's remoteJidAlt is never read — LID ↔ phone comes from the message DB at delivery.
+- Ingress: remoteJid must be a phone (`\d{5,20}@s.whatsapp.net`), group (`\d{5,40}(-\d{5,20})?@g.us`) or LID (`\d{5,40}@lid`) chat, else skipped; group stubs (messageStubType, no message) skipped; control check runs on content unwrapped from ≤ 4 wrapper levels (deeper = ordinary message, fail open).

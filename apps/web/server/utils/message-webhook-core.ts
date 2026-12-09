@@ -27,16 +27,37 @@ export const MAX_DELIVERY_ATTEMPTS = 6
 const MAX_ITEMS = 500
 /** Older than this = history-like replay, not news. */
 const STALE_MS = 24 * 60 * 60 * 1000
-// = CHAT_JID_PATTERN / MAX_CHAT_JID_LENGTH in chat-jid.ts, restated (no imports).
-const JID_PATTERN = /^[^@\s]+@[^@\s]+$/
-const MAX_JID_LENGTH = 200
+/**
+ * The only chat shapes a hint may name: phone chat, group (old
+ * `creator-time` ids included) and LID chat. The chat id reaches a
+ * receiver's prompt, so a forged or odd `remoteJid` is skipped, never passed on.
+ */
+const CHAT_JID_SHAPES = [
+  /^\d{5,20}@s\.whatsapp\.net$/,
+  /^\d{5,40}(-\d{5,20})?@g\.us$/,
+  /^\d{5,40}@lid$/,
+]
 /**
  * Control records read-messages drops (classifyContent in chats.ts): nothing
- * new to read, so no wake-up. Matched on the payload's keys as well as
- * `messageType`, which is Baileys' first-key guess and can be
- * `messageContextInfo` for a reaction.
+ * new to read, so no wake-up. Decided on the unwrapped payload's keys;
+ * `messageType` (Baileys' first-key guess) settles it only when it names one
+ * of these — a wrapper type alone says nothing.
  */
 const CONTROL_TYPES = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage'])
+/**
+ * `{ message: Message }` wrappers: Baileys' normalizeMessageContent set plus
+ * associatedChildMessage (WRAPPER_KEYS in chats.ts). A reaction or a
+ * deletion can arrive inside any of them.
+ */
+const WRAPPER_KEYS: ReadonlySet<string> = new Set([
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'editedMessage',
+  'associatedChildMessage',
+])
 
 const BACKOFF_BASE_MS = 15_000
 const BACKOFF_CAP_MS = 30 * 60 * 1000
@@ -44,8 +65,6 @@ const BACKOFF_CAP_MS = 30 * 60 * 1000
 export interface MessageHint {
   /** The literal `key.remoteJid` — what token scope and read-messages match. */
   chatJid: string
-  /** `key.remoteJidAlt` (the chat's other addressing form), allowlist only. */
-  chatJidAlt?: string
   /** Earliest message in the batch for this chat, ISO. */
   firstMessageAt: string
   /** Latest message in the batch for this chat, ISO. */
@@ -58,8 +77,8 @@ type Rec = Record<string, unknown>
 const isRecord = (value: unknown): value is Rec =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-function validJid(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= MAX_JID_LENGTH && JID_PATTERN.test(value)
+function validChatJid(value: unknown): value is string {
+  return typeof value === 'string' && CHAT_JID_SHAPES.some(shape => shape.test(value))
 }
 
 /** Seconds as number, numeric string or protobuf Long `{ low, high }`; undefined if none of those. */
@@ -72,11 +91,35 @@ function timestampSeconds(value: unknown): number | undefined {
   return undefined
 }
 
+// messageContextInfo rides beside the content; it says nothing about what it is.
+const contentKeys = (message: Rec): string[] => Object.keys(message).filter(k => k !== 'messageContextInfo')
+
+/**
+ * The content inside known wrappers, at most `maxDepth` levels down. Deeper
+ * nesting stays wrapped and so reads as an ordinary message: a spurious wake
+ * is harmless, a lost one is not.
+ */
+export function unwrapMessage(message: Rec, maxDepth = 4): Rec {
+  let current = message
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const keys = contentKeys(current)
+    if (keys.length !== 1 || !WRAPPER_KEYS.has(keys[0]!)) return current
+    const wrapper = current[keys[0]!]
+    if (!isRecord(wrapper) || !isRecord(wrapper.message)) return current
+    current = wrapper.message
+  }
+  return current
+}
+
+/**
+ * Edits: a top-level protocolMessage (type-14 edit included) is filtered like
+ * any control record; an editedMessage wrapper passes around ordinary content
+ * and is filtered around a control record.
+ */
 function isControl(item: Rec): boolean {
   if (typeof item.messageType === 'string' && CONTROL_TYPES.has(item.messageType)) return true
   if (!isRecord(item.message)) return false
-  // messageContextInfo rides beside the content; it says nothing about what it is.
-  const keys = Object.keys(item.message).filter(k => k !== 'messageContextInfo')
+  const keys = contentKeys(unwrapMessage(item.message))
   return keys.length === 1 && CONTROL_TYPES.has(keys[0]!)
 }
 
@@ -86,7 +129,8 @@ function isControl(item: Rec): boolean {
  * at pairing) explicitly, since a phone's whole history is not news.
  *
  * Payload = hint, as for connection.update: nothing here is trusted beyond
- * "look at this chat". Content, pushName and message ids are never read.
+ * "look at this chat". Content, pushName, message ids and remoteJidAlt are
+ * never read — LID ↔ phone is the message DB's answer, not the payload's.
  */
 export function extractMessageHints(payload: unknown, nowMs: number): { instance: string, hints: MessageHint[] } | undefined {
   if (!isRecord(payload)) return undefined
@@ -97,7 +141,7 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
   if (!instance) return undefined
 
   const items = (Array.isArray(payload.data) ? payload.data : [payload.data]).slice(0, MAX_ITEMS)
-  const byChat = new Map<string, { alt?: string, first: number, last: number, count: number }>()
+  const byChat = new Map<string, { first: number, last: number, count: number }>()
   for (const item of items) {
     if (!isRecord(item) || !isRecord(item.key)) continue
     const key = item.key
@@ -105,9 +149,11 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
     // would wake itself.
     if (key.fromMe === true) continue
     const jid = key.remoteJid
-    if (!validJid(jid)) continue
-    // Status updates, broadcast lists and channels aren't conversations.
+    if (!validChatJid(jid)) continue
+    // Outside the shapes already; kept so loosening them can't let these in.
     if (jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue
+    // Group stubs (created, member added, …): read-messages shows an empty row.
+    if (item.messageStubType != null && !isRecord(item.message)) continue
     if (isControl(item)) continue
 
     const seconds = timestampSeconds(item.messageTimestamp)
@@ -116,23 +162,20 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
     const at = seconds === undefined ? nowMs : Math.min(seconds * 1000, nowMs)
     if (at < nowMs - STALE_MS) continue
 
-    const alt = validJid(key.remoteJidAlt) ? key.remoteJidAlt : undefined
     const seen = byChat.get(jid)
     if (!seen) {
-      byChat.set(jid, { alt, first: at, last: at, count: 1 })
+      byChat.set(jid, { first: at, last: at, count: 1 })
       continue
     }
     seen.count += 1
     seen.first = Math.min(seen.first, at)
     seen.last = Math.max(seen.last, at)
-    seen.alt ??= alt
   }
 
   const hints: MessageHint[] = []
   for (const [chatJid, s] of byChat) {
     hints.push({
       chatJid,
-      ...(s.alt ? { chatJidAlt: s.alt } : {}),
       firstMessageAt: new Date(s.first).toISOString(),
       messageAt: new Date(s.last).toISOString(),
       count: s.count,
@@ -243,12 +286,11 @@ export function buildHintBody(e: {
 
 /**
  * The webhook's own chat list narrows what the token reaches, never widens it
- * (scope is re-checked on the literal chat at delivery). Matches either
- * addressing form, since the owner may have picked the LID or the phone JID.
+ * (scope is re-checked on the literal chat at delivery). Literal match.
  */
-export function allowlistAdmits(allowlist: string[] | undefined | null, chatJid: string, chatJidAlt?: string): boolean {
+export function allowlistAdmits(allowlist: string[] | undefined | null, chatJid: string): boolean {
   if (allowlist == null) return true
-  return allowlist.includes(chatJid) || (chatJidAlt !== undefined && allowlist.includes(chatJidAlt))
+  return allowlist.includes(chatJid)
 }
 
 const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/

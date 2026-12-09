@@ -367,12 +367,11 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
   }
   const debounce = interval(DEBOUNCE_MS)
   for (const hint of hints) {
-    const alt = hint.chatJidAlt ?? null
     try {
       const result = await sql`
         INSERT INTO app.message_webhook_events AS e
-          (webhook, chat_jid, chat_jid_alt, first_message_at, last_message_at, message_count, due_at)
-        SELECT w.token_id, ${hint.chatJid}::text, ${alt}::text,
+          (webhook, chat_jid, first_message_at, last_message_at, message_count, due_at)
+        SELECT w.token_id, ${hint.chatJid}::text,
                ${hint.firstMessageAt}::timestamptz, ${hint.messageAt}::timestamptz, ${hint.count}::integer,
                greatest(
                  now() + ${debounce}::interval,
@@ -385,14 +384,16 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
         JOIN app.mcp_tokens t ON t.id = w.token_id
         WHERE i.name = ${instanceName} AND i.kind = 'whatsapp' AND w.enabled
           AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
+          -- Pre-filter only, deciding nothing: a LID on either side may be the
+          -- other's phone chat, which delivery's allowlist check settles.
           AND (w.chat_allowlist IS NULL
             OR w.chat_allowlist ? ${hint.chatJid}::text
-            OR w.chat_allowlist ? ${alt}::text)
+            OR ${hint.chatJid}::text LIKE '%@lid'
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(w.chat_allowlist) a WHERE a LIKE '%@lid'))
         ON CONFLICT (webhook, chat_jid) WHERE status = 'pending' DO UPDATE SET
           message_count = e.message_count + excluded.message_count,
           first_message_at = least(e.first_message_at, excluded.first_message_at),
-          last_message_at = greatest(e.last_message_at, excluded.last_message_at),
-          chat_jid_alt = coalesce(e.chat_jid_alt, excluded.chat_jid_alt)
+          last_message_at = greatest(e.last_message_at, excluded.last_message_at)
       `
       touched += result.count
     }
@@ -455,7 +456,7 @@ async function backToPending(
 ): Promise<void> {
   const sql = await appDb()
   const lastError = opts.lastError === undefined ? null : clip(opts.lastError)
-  type Folded = Pick<AppMessageWebhookEvent, 'id' | 'message_count' | 'first_message_at' | 'last_message_at' | 'chat_jid_alt'>
+  type Folded = Pick<AppMessageWebhookEvent, 'id' | 'message_count' | 'first_message_at' | 'last_message_at'>
   for (let pass = 0; pass < 3; pass++) {
     try {
       await sql.begin(async (tx) => {
@@ -467,7 +468,7 @@ async function backToPending(
         // Our lease lapsed and another worker has the row: write nothing.
         if (!mine) return
         const [other] = await tx<Folded[]>`
-          SELECT id, message_count, first_message_at, last_message_at, chat_jid_alt
+          SELECT id, message_count, first_message_at, last_message_at
           FROM app.message_webhook_events
           WHERE webhook = ${e.webhook} AND chat_jid = ${e.chat_jid} AND status = 'pending'
             AND id <> ${e.id}
@@ -479,7 +480,7 @@ async function backToPending(
             UPDATE app.message_webhook_events SET
               status = 'dropped', last_error = ${`merged into ${e.id}`}
             WHERE id = ${other.id} AND status = 'pending'
-            RETURNING id, message_count, first_message_at, last_message_at, chat_jid_alt
+            RETURNING id, message_count, first_message_at, last_message_at
           `
         }
         await tx`
@@ -489,7 +490,6 @@ async function backToPending(
             message_count = message_count + ${folded?.message_count ?? 0}::integer,
             first_message_at = least(first_message_at, ${folded?.first_message_at ?? null}::timestamptz),
             last_message_at = greatest(last_message_at, ${folded?.last_message_at ?? null}::timestamptz),
-            chat_jid_alt = coalesce(chat_jid_alt, ${folded?.chat_jid_alt ?? null}::text),
             last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
             last_error = coalesce(${lastError}::text, last_error),
             lease_until = NULL, lease_owner = NULL
@@ -538,7 +538,7 @@ async function refusalFor(webhook: AppMessageWebhook, e: AppMessageWebhookEvent)
   if (!scopeGrantsTool(auth.scope, 'read-messages')) return 'the token may not call read-messages'
   // Literal, as read-messages matches it.
   if (!isChatAllowed(auth.scope, e.chat_jid)) return 'the chat is outside the token\'s scope'
-  if (!allowlistAdmits(allowlistOf(webhook.chat_allowlist), e.chat_jid, e.chat_jid_alt)) {
+  if (!allowlistAdmits(allowlistOf(webhook.chat_allowlist), e.chat_jid)) {
     return 'the chat is not on the webhook\'s list'
   }
   return undefined

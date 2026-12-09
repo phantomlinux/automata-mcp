@@ -1064,8 +1064,8 @@ export const APP_MIGRATIONS: AppMigration[] = [
         auth_header_name  text NOT NULL DEFAULT '' CHECK (length(auth_header_name) <= 64),
         auth_header_value text NOT NULL DEFAULT '' CHECK (length(auth_header_value) <= 4096),
         signing_secret    text NOT NULL CHECK (signing_secret LIKE 'whsec_%'),
-        chat_allowlist    jsonb,
-        enabled           boolean NOT NULL DEFAULT true,
+        chat_allowlist    jsonb CHECK (chat_allowlist IS NULL OR jsonb_typeof(chat_allowlist) = 'array'),
+        enabled          boolean NOT NULL DEFAULT true,
         created_by        text REFERENCES app.users (id) ON DELETE SET NULL,
         created           timestamptz NOT NULL DEFAULT now(),
         updated           timestamptz NOT NULL DEFAULT now()
@@ -1079,20 +1079,17 @@ export const APP_MIGRATIONS: AppMigration[] = [
       -- whatsapp_group_scans; NULL is free (not '-infinity', which the pool's
       -- timestamp transform cannot turn into an ISO string). lease_owner fences
       -- the finishing write, so an expired lease's late result can't land.
-      -- chat_jid_alt is the payload's remoteJidAlt, kept only so the
-      -- allowlist can match either form; scope stays the literal chat_jid.
       CREATE TABLE app.message_webhook_events (
         id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         webhook          text NOT NULL REFERENCES app.message_webhooks (token_id) ON DELETE CASCADE,
         chat_jid         text NOT NULL CHECK (length(chat_jid) <= 200),
-        chat_jid_alt     text CHECK (length(chat_jid_alt) <= 200),
         first_message_at timestamptz NOT NULL,
         last_message_at  timestamptz NOT NULL,
         message_count    integer NOT NULL DEFAULT 1 CHECK (message_count >= 1),
         status           text NOT NULL DEFAULT 'pending'
                          CHECK (status IN ('pending', 'delivering', 'delivered', 'failed', 'dropped')),
-        attempts         integer NOT NULL DEFAULT 0,
-        due_at           timestamptz NOT NULL,
+        attempts         integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        due_at          timestamptz NOT NULL,
         lease_until      timestamptz,
         lease_owner      text,
         last_status      integer,
