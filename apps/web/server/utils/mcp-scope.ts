@@ -208,7 +208,11 @@ export function assertTableAllowed(scope: McpScope, qname: string): void {
 
 // ── chats ──────────────────────────────────────────────────────────────────
 
-function isChatAllowed(scope: McpScope, jid: string): boolean {
+/**
+ * The literal check `assertChatAllowed` makes, for a caller with no one to
+ * refuse to — a message webhook delivery (#381) drops the hint instead.
+ */
+export function isChatAllowed(scope: McpScope, jid: string): boolean {
   if (scope.allChats) return true
   return scope.chatJids.includes(jid)
 }

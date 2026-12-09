@@ -202,37 +202,16 @@ export async function resolveMcpAuth(event: H3Event): Promise<McpAuth | undefine
   //   no assignment, role member       → 401, logged   assignment revoked
   //   role admin                       → authorized, assignments not consulted
   const hash = hashMcpToken(token)
-  let record: McpTokenFacts | undefined
-  let instance: AppInstance | undefined
+  let facts: { record?: McpTokenFacts, instance?: AppInstance }
   try {
-    const sql = await appDb()
-    ;[record] = await sql<McpTokenFacts[]>`
-      SELECT t.id, t.assigned_to, t.instance, t.token_hash, t.expires_at, t.revoked,
-             t.all_chats, t.chat_jids, t.all_tables, t.table_names, t.all_tools, t.tool_names,
-             t.send_disclaimer, t.requested_at, t.approved_at,
-             u.email AS user_email, u.name AS user_name,
-             m.role AS member_role, m.org AS member_org,
-             o.max_connections, o.max_tokens,
-             o.record_tool_calls, o.tool_calls_required,
-             EXISTS (
-               SELECT 1 FROM app.instance_assignments a
-               WHERE a.user_id = t.assigned_to AND a.instance = t.instance
-             ) AS assigned,
-             (t.last_used_at IS NULL
-               OR t.last_used_at < now() - ${LAST_USED_RESOLUTION}::interval) AS last_used_due
-      FROM app.mcp_tokens t
-      LEFT JOIN app.users u ON u.id = t.assigned_to
-      LEFT JOIN app.memberships m ON m.user_id = t.assigned_to
-      LEFT JOIN app.organizations o ON o.id = m.org
-      WHERE t.token_hash = ${hash}
-    `
-    if (record) instance = await getRow<AppInstance>('instances', record.instance)
+    facts = await loadTokenFacts({ hash })
   } catch (error) {
     // Answering 401 here would tell a client its valid token had been revoked
     // and invite it to throw the token away.
     console.error('[mcp-auth] could not resolve a token against the app database:', error)
     throw appDbUnavailable(error)
   }
+  const { record, instance } = facts
 
   if (!record) return undefined
 
@@ -254,6 +233,89 @@ export async function resolveMcpAuth(event: H3Event): Promise<McpAuth | undefine
     return undefined
   }
 
+  const auth = authorizeTokenFacts(record, instance)
+  if (!auth) return undefined
+
+  // Best-effort; a write failure must not fail an otherwise valid request.
+  // At most once per `LAST_USED_RESOLUTION` per token (#249): skipped outright
+  // when the read above already saw a fresh value — no row lock at all — and
+  // conditional in SQL, so concurrent requests that all read it stale write
+  // once between them; the rest match nothing and leave no row version behind.
+  // Clock comparison stays in Postgres on both sides: app and DB clocks differ.
+  if (record.last_used_due) {
+    const tokenId = record.id
+    void appDb()
+      .then(sql => sql`
+        UPDATE app.mcp_tokens SET last_used_at = now()
+        WHERE id = ${tokenId}
+          AND (last_used_at IS NULL OR last_used_at < now() - ${LAST_USED_RESOLUTION}::interval)
+      `)
+      .catch(() => {})
+  }
+
+  return auth
+}
+
+/**
+ * The same decision as `resolveMcpAuth`, for a caller that holds a token id
+ * rather than a presented secret — outbound message webhooks (#381), which
+ * deliver only while the token they belong to would still answer an MCP
+ * request. One rule, so revoking, unassigning or removing someone stops their
+ * webhook exactly as it stops their connector.
+ *
+ * Not a use of the token: `last_used_at` is left alone. No URL is involved,
+ * so there is no pinned connection to check.
+ *
+ * A read failure **throws** (the raw error), never `undefined` — the rule of
+ * every auth read: an outage is not a revocation, and a delivery that read
+ * one as such would drop the event.
+ */
+export async function authorizeToken(tokenId: string): Promise<McpAuth | undefined> {
+  const { record, instance } = await loadTokenFacts({ id: tokenId })
+  if (!record) return undefined
+  return authorizeTokenFacts(record, instance)
+}
+
+/**
+ * One query for the token and the facts about its holder, then the instance
+ * row by primary key. Throws on any read failure; each caller decides what an
+ * outage means on its surface.
+ */
+async function loadTokenFacts(
+  where: { hash: string } | { id: string },
+): Promise<{ record?: McpTokenFacts, instance?: AppInstance }> {
+  const sql = await appDb()
+  const [record] = await sql<McpTokenFacts[]>`
+    SELECT t.id, t.assigned_to, t.instance, t.token_hash, t.expires_at, t.revoked,
+           t.all_chats, t.chat_jids, t.all_tables, t.table_names, t.all_tools, t.tool_names,
+           t.send_disclaimer, t.requested_at, t.approved_at,
+           u.email AS user_email, u.name AS user_name,
+           m.role AS member_role, m.org AS member_org,
+           o.max_connections, o.max_tokens,
+           o.record_tool_calls, o.tool_calls_required,
+           EXISTS (
+             SELECT 1 FROM app.instance_assignments a
+             WHERE a.user_id = t.assigned_to AND a.instance = t.instance
+           ) AS assigned,
+           (t.last_used_at IS NULL
+             OR t.last_used_at < now() - ${LAST_USED_RESOLUTION}::interval) AS last_used_due
+    FROM app.mcp_tokens t
+    LEFT JOIN app.users u ON u.id = t.assigned_to
+    LEFT JOIN app.memberships m ON m.user_id = t.assigned_to
+    LEFT JOIN app.organizations o ON o.id = m.org
+    WHERE ${'hash' in where ? sql`t.token_hash = ${where.hash}` : sql`t.id = ${where.id}`}
+  `
+  if (!record) return {}
+  return { record, instance: await getRow<AppInstance>('instances', record.instance) }
+}
+
+/**
+ * Everything after the row is read: whether the token, its holder and its
+ * connection still add up to a working credential, and the per-kind `McpAuth`
+ * when they do. Shared by `resolveMcpAuth` and `authorizeToken`, so the two
+ * cannot disagree. No I/O but logs.
+ */
+function authorizeTokenFacts(record: McpTokenFacts, instance: AppInstance | undefined): McpAuth | undefined {
   if (record.revoked) return undefined
   // A member's request no manager has approved. Its secret was never shown to
   // anyone, but the row must not authenticate whatever is presented for it.
@@ -352,23 +414,6 @@ export async function resolveMcpAuth(event: H3Event): Promise<McpAuth | undefine
     }
     default:
       return assertNever(kind, 'connection kind')
-  }
-
-  // Best-effort; a write failure must not fail an otherwise valid request.
-  // At most once per `LAST_USED_RESOLUTION` per token (#249): skipped outright
-  // when the read above already saw a fresh value — no row lock at all — and
-  // conditional in SQL, so concurrent requests that all read it stale write
-  // once between them; the rest match nothing and leave no row version behind.
-  // Clock comparison stays in Postgres on both sides: app and DB clocks differ.
-  if (record.last_used_due) {
-    const tokenId = record.id
-    void appDb()
-      .then(sql => sql`
-        UPDATE app.mcp_tokens SET last_used_at = now()
-        WHERE id = ${tokenId}
-          AND (last_used_at IS NULL OR last_used_at < now() - ${LAST_USED_RESOLUTION}::interval)
-      `)
-      .catch(() => {})
   }
 
   return auth
