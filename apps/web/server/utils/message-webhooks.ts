@@ -16,13 +16,18 @@ import {
   DELIVERY_DEADLINE_MS,
   DELIVERY_FINISH_MARGIN_MS,
   DELIVERY_WORK_DEADLINE_MS,
+  GUARD_REFUSED,
+  guardRefusalText,
   isHintChatJid,
   isRetryableStatus,
   LEASE_MS,
   MAX_DELIVERY_ATTEMPTS,
   type MessageHint,
   mintSigningSecret,
+  networkErrorText,
+  requestBuildErrorText,
   retryDelayMs,
+  retryOnDeadlock,
   signWebhook,
   validateHeaderName,
   WEBHOOK_RATE_PER_MINUTE,
@@ -65,8 +70,11 @@ import {
  * without it nothing is enabled, subscribed, queued or delivered; rows already
  * queued are held, then dropped after 24 h.
  *
- * Logs name event, webhook (= token) and chat ids only: never the URL, a
- * header value, the signing secret or anything from a message.
+ * Logs, `last_error` and the attempt log carry event and webhook (= token) ids,
+ * statuses and fixed texts only: never a chat id (a 1:1 chat is a phone
+ * number), the URL or its host (guard, DNS and socket messages name it, so
+ * they are mapped to fixed strings — message-webhook-core.ts), a header value,
+ * the signing secret or anything from a message.
  */
 
 /** Allowlist entries per webhook. */
@@ -489,9 +497,13 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
     return 0
   }
   const debounce = interval(DEBOUNCE_MS)
+  // Retries stay inside the route's wait; past it the hint is lost anyway.
+  const deadline = Date.now() + ENQUEUE_DEADLINE_MS
   for (const hint of hints) {
     try {
-      const result = await sql`
+      // With >= 2 webhooks on a chat this can deadlock against a claim's
+      // UPDATE; as the victim, the hint would be lost for every webhook.
+      const result = await retryOnDeadlock(() => sql`
         INSERT INTO app.message_webhook_events AS e
           (webhook, chat_jid, first_message_at, last_message_at, message_count, due_at)
         SELECT w.token_id, ${hint.chatJid}::text,
@@ -522,11 +534,11 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
           message_count = e.message_count + excluded.message_count,
           first_message_at = least(e.first_message_at, excluded.first_message_at),
           last_message_at = greatest(e.last_message_at, excluded.last_message_at)
-      `
+      `, deadline)
       touched += result.count
     }
     catch (error) {
-      log(`could not queue a hint for chat ${hint.chatJid}:`, error)
+      log('could not queue a message hint:', error)
     }
   }
   if (touched > 0) kickMessageWebhookWorker()
@@ -739,7 +751,7 @@ function postPinned(
         ? { kind: 'network', error: workDeadlineError }
         : signal.aborted
           ? { kind: 'network', error: `no answer within ${DELIVERY_DEADLINE_MS / 1000} s` }
-          : { kind: 'network', error: `could not be reached (${(error as NodeJS.ErrnoException).code ?? error.message})` })
+          : { kind: 'network', error: `could not be reached (${networkErrorText(error)})` })
     const req = request({
       method: 'POST',
       hostname: address,
@@ -778,7 +790,7 @@ function postPinned(
     // row saved before validHeader learnt its current rule must still close as
     // a readable failure, not loop on lease expiry.
     kind: 'refused' as const,
-    error: `the request could not be built (${(error as NodeJS.ErrnoException).code ?? error.message})`,
+    error: requestBuildErrorText(error),
   }))
 }
 
@@ -800,7 +812,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
   `
   // Deleted meanwhile: the row went with it (cascade).
   if (!webhook) return
-  const what = `event ${e.id} (webhook ${webhook.token_id}, chat ${e.chat_jid})`
+  const what = `event ${e.id} (webhook ${webhook.token_id})`
   const timedOut = () => retryOrFail(e, { lastError: `${workDeadlineError}, nothing sent` })
 
   // A row reclaimed after crashes keeps counting attempts; stop it somewhere.
@@ -822,7 +834,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     ;({ address } = await abortable(assertPublicUrl(webhook.url, 'Webhook URL'), signal))
   }
   catch (error) {
-    if (!signal.aborted) guardRefusal = (error as { message?: string }).message ?? 'address refused'
+    if (!signal.aborted) guardRefusal = guardRefusalText(error)
   }
   if (signal.aborted) {
     await timedOut()
@@ -872,7 +884,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
   if (address === undefined) {
     // The address now resolves somewhere the guard refuses. Not retried:
     // the owner has to change the URL (or their DNS).
-    const error = guardRefusal ?? 'address refused'
+    const error = guardRefusal ?? GUARD_REFUSED
     await recordAttempt(e, { error, durationMs: performance.now() - guardStarted })
     log(`${what} failed: ${error}`)
     await finish(e, { status: 'failed', lastError: error })
@@ -1127,7 +1139,7 @@ export async function runMessageWebhookWorker(limit = CLAIM_LIMIT): Promise<numb
     what: ({ e }) => `message webhook event ${e.id}`,
     // The row stays `delivering` until its lease lapses, then it is claimed
     // again and the attempt counts.
-    onError: ({ e }, error) => log(`event ${e.id} (webhook ${e.webhook}, chat ${e.chat_jid}) did not finish:`, error),
+    onError: ({ e }, error) => log(`event ${e.id} (webhook ${e.webhook}) did not finish:`, error),
   }, ({ e, signal }) => deliverEvent(e, signal))
 
   return claimed.length

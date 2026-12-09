@@ -52,11 +52,16 @@ call.
 read — chat scope, tool scope, expiry, revocation, whether its holder still
 reaches the connection — lives on the token, and the woken agent reads with that
 token. So the webhook belongs to it too, and **every delivery re-checks the
-token** exactly as an MCP request would. Revoke the token, let it expire,
-unassign its holder, remove them from the organization, take `read-messages` out
-of its scope or the chat out of its chat list, or let the organization fall over
-its plan limits so this token stops answering — and the next notice is
-**dropped**, not sent. There is no second list of "which chats" to forget about.
+token** with the same authorization decision an MCP request gets (revoked,
+expired, holder's membership and assignment, plan limits), plus `read-messages`
+in its tool scope and the chat in its chat scope. The MCP request rate limits
+are not charged; deliveries have their own caps (see "Pacing"). Revoke the
+token, let it expire, unassign its holder, remove them from the organization,
+take `read-messages` out of its scope or the chat out of its chat list, or let
+the organization fall over its plan limits so this token stops answering — and
+the next notice whose check runs after that is **dropped**, not sent. A POST
+already past its last check when you do it (at most its 10 s deadline) still
+arrives. There is no second list of "which chats" to forget about.
 
 **Chat scope is checked on the chat the messages are stored under**, literally,
 as `read-messages` checks it. A token scoped only to a person's phone-number
@@ -160,6 +165,24 @@ an organization or connection at its limit (see "Limits"), a non-WhatsApp
 connection, a refused address, a bad header name (`Content-Type`, `Host`,
 `webhook-*`, `User-Agent` and hop-by-hop headers are ours) or a malformed chat id.
 
+### Token rotation
+
+**Rotating the connector token does not stop or change its webhook.** Rotation
+(`POST /api/tokens/<token id>/rotate`) replaces the token's secret on the same
+token row — same id, same scope, expiry and holder. The webhook is keyed on that
+id, so it stays configured and keeps delivering, just as on the MCP endpoint
+the old secret stops working and the new one works at once. The webhook's own
+URL, auth header and signing secret are untouched by it; rotate those in the
+**Webhook** dialog (**Rotate signing secret**, a new header value).
+
+- To **stop** deliveries: turn the webhook off, delete it, or **revoke** the
+  token — a revoked token's notices are no longer queued, and any already
+  queued are dropped at their check.
+- **Revoking and issuing a new token** gives a new token id with no webhook:
+  configure it again on the new token (a new signing secret is minted). The
+  old webhook stays attached to the revoked token, delivering nothing, until
+  deleted.
+
 ## What arrives
 
 ```http
@@ -188,7 +211,9 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   (never strip `@lid`; see [WhatsApp connections](whatsapp.md)).
 - `since` / `until` = the oldest and newest message the notice covers;
   `count` = how many. Read with `since` to get just the new ones.
-- `webhook-id` = `eventId`, the same on every retry of one notice.
+- `webhook-id` = `eventId`, the same on every retry of one notice. You may
+  receive one notice more than once (see "Running several replicas"):
+  **deduplicate on `webhook-id`**.
 
 Any 2xx = delivered. The answer's body is ignored.
 
@@ -247,12 +272,30 @@ From Evolution's `messages.upsert` only. Skipped:
   `senderKeyDistributionMessage`) — what `read-messages` drops anyway.
 - **Messages stamped more than 24 hours ago** — replays, not news.
 
+### When a notice is lost before it is queued
+
+Delivery to your receiver is at-least-once **once a notice is queued**.
+Getting it queued is best effort: Evolution's report to Automata is answered
+`200` whatever happens (an error would send Evolution into its retry ladder),
+and Evolution doesn't resend a `200`. So no notice is queued when:
+
+- Evolution's `messages.upsert` body is larger than **1 MiB** — refused `413`
+  before it is read (Evolution retries, then gives up). Large batches with
+  media thumbnails are what reach it.
+- A single report carries more than 500 messages — the rest are not looked at.
+- Automata's database can't take the notice within **3 seconds**, or answers an
+  error. A deadlock with a concurrent delivery is retried up to 3 times inside
+  those 3 seconds; other errors are not.
+
+The next message in that chat queues a notice as usual.
+
 ## Pacing
 
 - **Coalescing.** Messages in one chat within **10 seconds** become one notice,
-  with `count` saying how many; a chat produces at most one notice per 10 s even
-  while the previous one is still being delivered. Only a notice that has never
-  been sent gathers messages — see retries below.
+  with `count` saying how many; a chat starts at most one new notice per 10 s
+  even while the previous one is still being delivered (retries of an earlier
+  notice come on top). Only a notice that has never been sent gathers
+  messages — see retries below.
 - **Caps.** At most **30 deliveries per minute per webhook**, and **30 per
   minute per connection** across every token's webhook on it, enforced when a
   notice is picked for delivery — across every replica, not per replica. Over
@@ -260,9 +303,13 @@ From Evolution's `messages.upsert` only. Skipped:
   failed, not counted as an attempt. See "Limits".
 - **Retries.** Up to **6 attempts** per notice, waits starting at **15 s** and
   doubling (±20%), never more than **30 minutes**. Retried: no answer within
-  10 s, a connection failure, `408`, `425`, `429`, any `5xx`. Not retried —
+  10 s, a connection failure, `408`, `425`, `429`, any `5xx`, a delivery's
+  work running past 30 s, and Automata failing to read the token, the chat's
+  links or the message database (these count as attempts too). Not retried —
   **failed** at once: a redirect (`3xx`; redirects are never followed), any other
-  `4xx`, and an address the guard now refuses. Your answer is the status line:
+  `4xx`, and an address the guard now refuses — including a name that doesn't
+  resolve at that moment, so a DNS outage on your side fails notices rather than
+  postponing them. Your answer is the status line:
   a `2xx` counts as delivered as soon as its headers arrive, however slowly the
   body follows (it is read and discarded).
 - **A retry is the same notice, resent unchanged** — same `webhook-id`, same
@@ -271,7 +318,8 @@ From Evolution's `messages.upsert` only. Skipped:
   the one being retried: an attempt we saw fail (timeout, reset) may still have
   reached you, and you'd rightly drop its resend as a duplicate. That new notice
   waits for the retry's back-off rather than reaching a failing receiver on a
-  second timer. So deduplicating on `webhook-id` never loses messages.
+  second timer. A `webhook-id`'s content is fixed from its first attempt, so
+  deduplicating on it drops only true repeats.
 
 ## Limits
 
@@ -329,9 +377,12 @@ A delivery's work (address lookup, checks, the POST) is cancelled after
 30 seconds, well inside the lease, and then retried. A replica that died
 mid-delivery is taken over when its lease lapses.
 
-Delivery stays **at-least-once**: if a process dies after your receiver
-processed a notice but before the result was recorded, the notice is sent
-again with the same `webhook-id` and the same content. Deduplicate on it.
+Delivery stays **at-least-once** (for a queued notice): if a process dies after
+your receiver processed a notice but before the result was recorded, the
+notice is sent again with the same `webhook-id` and the same content. The
+fences also can't recall a POST already on the wire: a replica stalled for
+longer than the lease (a frozen VM, say) can overlap with the one that took its
+notice over, and both POST it. Deduplicate on `webhook-id`.
 
 ## The Evolution side
 
@@ -361,6 +412,15 @@ revoked, chat out of scope, webhook off, no new message in the chat (hint not
 confirmed), message database not available, held 24 h without
 `NUXT_WEBHOOK_SECRET`, …).
 
+The error column holds fixed texts — `could not be reached (connection
+refused)`, `TLS certificate refused`, `receiver address refused by the SSRF
+guard`, `receiver name did not resolve`, `answered 503`, … — never the URL, its
+host or port, or a message from the network: the dialog is read by everyone who
+manages the connection and by the token's holder. Diagnose with the status and
+the error class, and the URL you configured. The chat column shows the chat id
+(for a 1:1 chat, a phone number); everyone who sees the log can see the token's
+chats anyway.
+
 Operators can read the tables directly:
 
 ```sql
@@ -384,8 +444,12 @@ WHERE created > now() - interval '1 day' AND status IN ('failed', 'dropped')
 GROUP BY 1, 2;
 ```
 
-Server log lines start with `[message-webhooks]` and name event, token and chat
-ids only — never the URL, a header value, the signing secret or message content.
+Server log lines start with `[message-webhooks]` and name event and token
+(= webhook) ids, statuses and fixed texts only — never a chat id or phone
+number, the URL or its host, a header value, the signing secret or message
+content. Database errors are logged with their cause. Outside this feature:
+the address guard's own lines (`[net-guard] DNS lookup failed for <host>`) name
+the host, as they do for every connection kind.
 
 **Retention:** finished notices (and their attempts) are deleted after
 **7 days** by the daily `webhooks:prune` task.
@@ -410,6 +474,11 @@ WhatsApp whenever someone writes:
 4. In the agent's instructions, tell it what the notice means: *when triggered,
    call `read-messages` with `jid` = the payload's `chatJid` and `since` = its
    `since`, then act on what you read.*
+5. **Deduplicate on `webhook-id`.** A notice can arrive more than once (a retry
+   after a timeout that did reach you, or a replica taking over). If the
+   trigger can't drop repeats itself, tell the agent to ignore a run whose
+   `eventId` it has already handled — or at least to check what it already
+   answered before replying, so one notice never gets two replies.
 
 Replies the agent sends through `send-text-message` don't wake it again — the
 account's own messages are never notified.

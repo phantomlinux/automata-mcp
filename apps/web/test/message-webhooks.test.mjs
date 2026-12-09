@@ -36,6 +36,15 @@ import {
   DELIVERY_FINISH_MARGIN_MS,
   LEASE_MS,
   abortable,
+  guardRefusalText,
+  networkErrorText,
+  requestBuildErrorText,
+  GUARD_REFUSED,
+  GUARD_UNRESOLVED,
+  retryOnDeadlock,
+  isDeadlock,
+  DEADLOCK_RETRIES,
+  DEADLOCK_MAX_DELAY_MS,
 } from '../server/utils/message-webhook-core.ts'
 import { getEventListeners } from 'node:events'
 
@@ -502,4 +511,114 @@ test('header names', () => {
     assert.equal(typeof validateHeaderName(reserved), 'string', reserved)
   }
   assert.equal(validateHeaderName('a'.repeat(64)), undefined)
+})
+
+// ── error text: no host, no number ─────────────────────────────────────────
+
+const HOST = 'internal.example:8443'
+const PHONE = '5511999999999'
+const leaky = code => Object.assign(new Error(`connect ${code ?? 'X'} ${HOST} for ${PHONE}@s.whatsapp.net`), code ? { code } : {})
+const clean = (text) => {
+  assert.equal(typeof text, 'string')
+  assert.ok(!text.includes('internal.example'), text)
+  assert.ok(!text.includes('8443'), text)
+  assert.ok(!text.includes(PHONE), text)
+}
+
+test('networkErrorText: fixed text by code, message never read', () => {
+  const expected = {
+    ECONNREFUSED: 'connection refused',
+    ENOTFOUND: GUARD_UNRESOLVED,
+    ETIMEDOUT: 'connection timed out',
+    ECONNRESET: 'connection reset',
+    CERT_HAS_EXPIRED: 'TLS certificate refused',
+    DEPTH_ZERO_SELF_SIGNED_CERT: 'TLS certificate refused',
+    ERR_TLS_CERT_ALTNAME_INVALID: 'TLS certificate refused',
+    UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'TLS certificate refused',
+    EPROTO: 'TLS handshake failed',
+  }
+  for (const [code, text] of Object.entries(expected)) {
+    const out = networkErrorText(leaky(code))
+    clean(out)
+    assert.equal(out, text, code)
+  }
+  for (const other of [leaky(undefined), leaky('EWHATEVER'), leaky(HOST), 'string error', null, undefined]) {
+    clean(networkErrorText(other))
+  }
+  assert.equal(networkErrorText(leaky(undefined)), 'connection error')
+  // A code that is itself the host is not echoed.
+  assert.equal(networkErrorText(leaky(HOST)), 'connection error')
+})
+
+test('guardRefusalText: two fixed texts, the guard\'s message never passed on', () => {
+  const unresolved = { statusCode: 422, message: `Webhook URL: ${HOST} does not resolve` }
+  const refused = { statusCode: 422, message: `Webhook URL: ${HOST} resolves to 10.0.0.5, a private or loopback address. ${PHONE}` }
+  assert.equal(guardRefusalText(unresolved), GUARD_UNRESOLVED)
+  assert.equal(guardRefusalText(refused), GUARD_REFUSED)
+  assert.equal(guardRefusalText(new Error('anything')), GUARD_REFUSED)
+  assert.equal(guardRefusalText(undefined), GUARD_REFUSED)
+  for (const e of [unresolved, refused]) clean(guardRefusalText(e))
+})
+
+test('requestBuildErrorText: fixed text', () => {
+  const e = Object.assign(new Error(`Invalid character in header content ["x-key"] ${HOST}`), { code: 'ERR_INVALID_CHAR' })
+  clean(requestBuildErrorText(e))
+  assert.match(requestBuildErrorText(e), /invalid auth header/)
+  clean(requestBuildErrorText(leaky('EOTHER')))
+})
+
+// ── deadlock retry ─────────────────────────────────────────────────────────
+
+const deadlock = () => Object.assign(new Error('deadlock detected'), { code: '40P01' })
+const noSleep = { sleep: async () => {}, now: () => 0, random: () => 0.5 }
+
+test('retryOnDeadlock: retries 40P01 up to DEADLOCK_RETRIES times, then throws it', async () => {
+  assert.equal(isDeadlock(deadlock()), true)
+  assert.equal(isDeadlock(Object.assign(new Error('x'), { code: '23505' })), false)
+
+  let calls = 0
+  const flaky = async () => {
+    calls++
+    if (calls < 3) throw deadlock()
+    return 'ok'
+  }
+  assert.equal(await retryOnDeadlock(flaky, 1e12, noSleep), 'ok')
+  assert.equal(calls, 3)
+
+  calls = 0
+  const always = async () => {
+    calls++
+    throw deadlock()
+  }
+  await assert.rejects(retryOnDeadlock(always, 1e12, noSleep), { code: '40P01' })
+  assert.equal(calls, 1 + DEADLOCK_RETRIES)
+
+  // A pause that would end past the deadline is not taken.
+  calls = 0
+  await assert.rejects(retryOnDeadlock(always, 10, noSleep), { code: '40P01' })
+  assert.equal(calls, 1)
+})
+
+test('retryOnDeadlock: other errors thrown at once; pauses jittered and <= 50 ms', async () => {
+  let calls = 0
+  const cancelled = async () => {
+    calls++
+    throw Object.assign(new Error('x'), { code: '57014' })
+  }
+  await assert.rejects(retryOnDeadlock(cancelled, 1e12, noSleep), { code: '57014' })
+  assert.equal(calls, 1)
+
+  const pauses = []
+  for (const r of [0, 0.5, 0.999]) {
+    let n = 0
+    const once = async () => {
+      n++
+      if (n < 2) throw deadlock()
+      return 'ok'
+    }
+    await retryOnDeadlock(once, 1e12, { now: () => 0, random: () => r, sleep: async (ms) => { pauses.push(ms) } })
+  }
+  assert.equal(pauses.length, 3)
+  for (const ms of pauses) assert.ok(ms > 0 && ms <= DEADLOCK_MAX_DELAY_MS, String(ms))
+  assert.notEqual(pauses[0], pauses[2])
 })

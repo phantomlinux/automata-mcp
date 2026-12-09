@@ -18,8 +18,16 @@ import type { H3Event } from 'h3'
 export const API_BODY_LIMIT = 64 * 1024
 /** Token create / scope edit: `chat_jids` and `table_names` are unbounded lists the picker fills. */
 export const SCOPE_BODY_LIMIT = 1024 * 1024
-/** Evolution and bridge webhooks: connection-state events only, but not ours to size exactly. */
+/** Bridge webhook: connection-state events only, but not ours to size exactly. */
 export const WEBHOOK_BODY_LIMIT = 256 * 1024
+/**
+ * Evolution webhook: connection updates and, for connections with a message
+ * webhook, `messages.upsert` — which batches messages and carries media
+ * thumbnails inline. A 413 sends Evolution into its retry ladder, so the cap
+ * sits well above a normal batch; a larger one is still refused and its hint
+ * lost (docs/webhooks.md).
+ */
+export const EVOLUTION_WEBHOOK_BODY_LIMIT = 1024 * 1024
 /**
  * /mcp, applied after the token authenticates. `create-email-draft` takes 100 000
  * characters of body (up to 6 bytes each once JSON-escaped), `run-query` 20 000.
@@ -32,6 +40,7 @@ const PAYLOAD_METHODS = new Set(['PATCH', 'POST', 'PUT', 'DELETE'])
 /** The cap for a non-MCP path. MCP is capped separately, after auth. */
 export function bodyLimitFor(path: string): number {
   const [pathname = ''] = path.split('?')
+  if (/^\/api\/webhook\/evolution\/?$/.test(pathname)) return EVOLUTION_WEBHOOK_BODY_LIMIT
   if (pathname.startsWith('/api/webhook/')) return WEBHOOK_BODY_LIMIT
   if (/^\/api\/instances\/[^/]+\/tokens\/?$/.test(pathname)) return SCOPE_BODY_LIMIT
   if (/^\/api\/tokens\/[^/]+\/?$/.test(pathname)) return SCOPE_BODY_LIMIT

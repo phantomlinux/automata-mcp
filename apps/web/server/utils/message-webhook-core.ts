@@ -286,6 +286,90 @@ export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
 }
 
+// ── error text ─────────────────────────────────────────────────────────────
+//
+// last_error, the attempt log and process logs get fixed strings only: guard,
+// DNS and socket messages carry the receiver's host:port (and net-guard's the
+// resolved address), and the deliveries view is read by every manager.
+
+export const GUARD_REFUSED = 'receiver address refused by the SSRF guard'
+export const GUARD_UNRESOLVED = 'receiver name did not resolve'
+
+/** A delivery-time `assertPublicUrl` refusal, by net-guard's known phrase. */
+export function guardRefusalText(error: unknown): string {
+  const message = isRecord(error) && typeof error.message === 'string' ? error.message : ''
+  return /does not resolve/.test(message) ? GUARD_UNRESOLVED : GUARD_REFUSED
+}
+
+const NETWORK_CODES: Readonly<Record<string, string>> = {
+  ECONNREFUSED: 'connection refused',
+  ECONNRESET: 'connection reset',
+  ETIMEDOUT: 'connection timed out',
+  ENOTFOUND: GUARD_UNRESOLVED,
+  EAI_AGAIN: GUARD_UNRESOLVED,
+  EHOSTUNREACH: 'host unreachable',
+  ENETUNREACH: 'network unreachable',
+  EPIPE: 'connection closed while sending',
+  ECONNABORTED: 'connection aborted',
+}
+
+/** A socket/TLS failure by its code; the message is never read. */
+export function networkErrorText(error: unknown): string {
+  const code = isRecord(error) && typeof error.code === 'string' ? error.code : ''
+  const known = NETWORK_CODES[code]
+  if (known) return known
+  // Node's TLS verify codes (CERT_HAS_EXPIRED, DEPTH_ZERO_SELF_SIGNED_CERT,
+  // ERR_TLS_CERT_ALTNAME_INVALID, UNABLE_TO_VERIFY_LEAF_SIGNATURE, …).
+  if (/CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)/.test(code)) return 'TLS certificate refused'
+  if (code === 'EPROTO' || code.startsWith('ERR_SSL_') || code.startsWith('ERR_TLS_')) return 'TLS handshake failed'
+  return 'connection error'
+}
+
+/** node:http refusing to build the request (a header stored before validHeader's rule). */
+export function requestBuildErrorText(error: unknown): string {
+  const code = isRecord(error) && typeof error.code === 'string' ? error.code : ''
+  if (code === 'ERR_INVALID_CHAR' || code === 'ERR_INVALID_HTTP_TOKEN' || code === 'ERR_HTTP_INVALID_HEADER_VALUE') {
+    return 'the request could not be built (invalid auth header)'
+  }
+  return 'the request could not be built'
+}
+
+// ── deadlock retry ─────────────────────────────────────────────────────────
+
+/** Retries after the first try, for a statement Postgres picked as deadlock victim. */
+export const DEADLOCK_RETRIES = 3
+export const DEADLOCK_MAX_DELAY_MS = 50
+
+export function isDeadlock(error: unknown): boolean {
+  return isRecord(error) && error.code === '40P01'
+}
+
+/**
+ * Run `work`, again up to `DEADLOCK_RETRIES` times when it fails with 40P01
+ * after a jittered pause ≤ `DEADLOCK_MAX_DELAY_MS`, while a pause would still
+ * end before `deadlineMs` (epoch ms). Any other error, or the last deadlock,
+ * is thrown as is.
+ */
+export async function retryOnDeadlock<T>(
+  work: () => Promise<T>,
+  deadlineMs: number,
+  opts: { now?: () => number, random?: () => number, sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  const now = opts.now ?? Date.now
+  const random = opts.random ?? Math.random
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  for (let retry = 0; ; retry++) {
+    try {
+      return await work()
+    }
+    catch (error) {
+      const delay = Math.round(DEADLOCK_MAX_DELAY_MS * (0.2 + 0.8 * random()))
+      if (!isDeadlock(error) || retry >= DEADLOCK_RETRIES || now() + delay >= deadlineMs) throw error
+      await sleep(delay)
+    }
+  }
+}
+
 // ── cancellation ───────────────────────────────────────────────────────────
 
 /**

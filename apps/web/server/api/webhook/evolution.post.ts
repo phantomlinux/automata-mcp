@@ -79,7 +79,8 @@ export default defineEventHandler(async (event) => {
     messages = extractMessageHints(payload, Date.now())
   }
   catch (error) {
-    console.error('[webhook] could not read a messages delivery:', error)
+    // Class only: a parse error's message can quote the payload it choked on.
+    console.error('[webhook] could not read a messages delivery:', error instanceof Error ? error.name : 'unknown error')
     return { ok: true }
   }
   if (messages) {
