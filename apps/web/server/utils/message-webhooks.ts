@@ -35,85 +35,53 @@ import {
 } from './message-webhook-core'
 
 /**
- * Outbound "new WhatsApp messages" webhooks (#381,
- * docs/plans/message-webhooks.md) — the I/O half; message-webhook-core.ts is
- * the pure half.
+ * Outbound "new WhatsApp messages" webhooks (#381, docs/plans/message-webhooks.md):
+ * the I/O half; message-webhook-core.ts is the pure half.
  *
  * One webhook per connector token. Evolution's `MESSAGES_UPSERT` reaches
- * api/webhook/evolution.post.ts, which turns it into hints and queues one
- * `pending` row per (webhook, chat) in `app.message_webhook_events` — later
- * messages in that chat fold into it until it is first claimed, never after
- * (a retry resends its id unchanged). A per-process worker
- * claims due rows under a lease — claims serialized across replicas by an
- * advisory lock, which is also where the per-webhook and per-connection rate
- * caps are spent — so
- * replicas share the queue without delivering one row twice at once.
+ * api/webhook/evolution.post.ts, which queues one `pending` row per
+ * (webhook, chat) in `app.message_webhook_events`; later messages fold into it
+ * until it is first claimed, never after (a retry resends its id unchanged). A
+ * per-process worker claims due rows under a lease, claims serialized across
+ * replicas by an advisory lock (which is also where the rate caps are spent).
  *
- * **Payload = hint, live read = fact, twice over.** Evolution's delivery is
- * unsigned, so it only ever says "look at this chat"; and the POST we send
- * carries no content either — the agent it wakes reads with the same token
- * through read-messages. Before every POST the token is authorized again
- * (`authorizeToken`, the very decision `resolveMcpAuth` makes), plus the
- * limit refusal, `read-messages` in its tool scope and the literal chat in its
- * chat scope (the allowlist also admits the chat's LID/phone partner, from the
- * message DB's links). Then the message DB must hold a received message in
- * that chat since the event's first one. Anything failing = the row is
- * `dropped`, nothing sent: revoking, unassigning or narrowing a token stops
- * its webhook on the next delivery.
+ * **Payload = hint, live read = fact.** Evolution's delivery is unsigned and
+ * ours carries no content. Before every POST the token is authorized again
+ * (`authorizeToken`, the decision `resolveMcpAuth` makes), then the limit
+ * refusal, `read-messages` in its tool scope, the literal chat in its chat
+ * scope and the allowlist; then the message DB must hold a received message in
+ * that chat since the event's first. Any failure = `dropped`, nothing sent.
  *
- * **The receiver is a user-chosen address.** Checked by `assertPublicUrl` at
- * save and again at every delivery, dialled pinned to the approved address
- * (as send-image.ts does), never redirected, one deadline over the whole
- * exchange, response body read and thrown away up to a cap.
+ * **The receiver is a user-chosen address:** `assertPublicUrl` at save and at
+ * every delivery, dialled pinned to the approved address (as send-image.ts
+ * does), no redirects, one deadline, response body read up to a cap and dropped.
  *
  * **Requires `NUXT_WEBHOOK_SECRET`, failing closed** (`messageWebhooksAvailable`):
- * without it nothing is enabled, subscribed, queued or delivered; rows already
- * queued are held, then dropped after 24 h.
+ * without it nothing is enabled, subscribed, queued or delivered; queued rows
+ * are held, then dropped after 24 h.
  *
- * Logs, `last_error` and the attempt log carry event and webhook (= token) ids,
- * statuses and fixed texts only: never a chat id (a 1:1 chat is a phone
- * number), the URL or its host (guard, DNS and socket messages name it, so
- * they are mapped to fixed strings — message-webhook-core.ts), a header value,
- * the signing secret or anything from a message.
+ * Logs, `last_error` and the attempt log carry ids, statuses and fixed texts
+ * only: never a chat id (a phone number), the URL or its host (guard, DNS and
+ * socket messages are mapped to fixed strings), a header value, the signing
+ * secret or message content.
  */
 
-/** Allowlist entries per webhook. */
 const MAX_ALLOWLIST = 200
-/** Auth header value length (= the column's CHECK). */
 const MAX_HEADER_VALUE = 4096
-/** Receiver URL length (= the column's CHECK). */
 const MAX_URL = 2000
 /** Response body read before the socket is dropped; we never look at it. */
 const MAX_RESPONSE_BYTES = 64 * 1024
-/**
- * `pg_advisory_xact_lock` key serializing claims across every replica, so the
- * per-webhook rate cap is read and spent by one claimer at a time. Arbitrary,
- * fixed, distinct from app-db.ts' migration key and signup-policy.ts' one.
- */
+/** `pg_advisory_xact_lock` key serializing claims across replicas. Arbitrary, distinct from app-db.ts' and signup-policy.ts' keys. */
 const CLAIM_LOCK = '7204118533901381'
-/**
- * Namespace for the per-org `pg_advisory_xact_lock` around a save's cap
- * count + write: hashed with the org id, so orgs don't wait on each other.
- */
+/** Prefix hashed with the org id for the per-org lock around a save's cap count + write. */
 const ORG_LOCK_PREFIX = 'message-webhooks:org:'
-/**
- * Evolution's `MESSAGES_UPSERT` delivery waits at most this long for the
- * enqueue. A stuck app DB must not hold Evolution's webhook call open: it
- * delivers its events one after another, so a hang here would stall every
- * later one (connection updates included).
- */
+/** Evolution delivers its events one after another, so a stuck app DB must not hold its call open. */
 export const ENQUEUE_DEADLINE_MS = 3_000
-/** How long finished rows (and their attempts) stay for the deliveries view. */
 const EVENT_RETENTION = '7 days'
 /** Worker tick; enqueue kicks it as well, so this is only the floor. */
 const WORKER_INTERVAL_MS = 2_000
-/**
- * Rows claimed per pass = deliveries in flight per process. Every claimed row
- * starts at once: its work deadline runs from the claim, so a row queued
- * behind slow ones would time out unstarted.
- */
+/** Rows claimed per pass = deliveries in flight; each starts at once because its work deadline runs from the claim. */
 const CLAIM_LIMIT = 4
-/** `last_error` column bound. */
 const MAX_ERROR = 500
 
 const interval = (ms: number) => `${ms} milliseconds`
@@ -126,18 +94,14 @@ const log = (message: string, error?: unknown) =>
 /** Shown by the 409 on enable and by the dialog's warning. */
 export const WEBHOOK_SECRET_REQUIRED_MESSAGE
   = 'Message webhooks need NUXT_WEBHOOK_SECRET on this server. Ask the operator to set it.'
-/** Pending rows held this long without the secret are dropped. */
 const HELD_EXPIRY = '24 hours'
 const HELD_EXPIRY_ERROR = 'held 24 h without NUXT_WEBHOOK_SECRET'
-/** Expiry pass at most this often per process. */
 const HELD_EXPIRY_EVERY_MS = 60_000
 
 /**
- * Message webhooks run only with `NUXT_WEBHOOK_SECRET` set: without it
- * /api/webhook/evolution is unauthenticated, and anyone knowing an instance
- * name could queue hints that wake a customer's agent. Connection events stay
- * survivable without it (payload = hint, live read decides); these don't.
- * Same accessor the route's check reads.
+ * Without `NUXT_WEBHOOK_SECRET` /api/webhook/evolution is unauthenticated and
+ * anyone knowing an instance name could queue hints; connection events survive
+ * that (payload = hint, live read decides), these don't. Same accessor as the route.
  */
 export function messageWebhooksAvailable(): boolean {
   return Boolean(useRuntimeConfig().webhookSecret)
@@ -355,7 +319,6 @@ export async function upsertMessageWebhook(
   // turns a new one on.
   const enabling = input.enabled ?? !existing
   assertTokenTakesWebhook(token, { enabling })
-  // Fail closed: nothing turns on without the secret.
   if (enabling && !messageWebhooksAvailable()) {
     throw createError({ statusCode: 409, statusMessage: WEBHOOK_SECRET_REQUIRED_MESSAGE })
   }
@@ -465,25 +428,19 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
 // ── enqueue ────────────────────────────────────────────────────────────────
 
 /**
- * Queue hints from one Evolution delivery: one statement per chat, fanning out
- * to every webhook on the connection whose allowlist admits it. While a chat's
- * row is `pending` and never claimed (`attempts = 0`), later messages fold into
- * it and `due_at` stays put, so a hint goes out at most `DEBOUNCE_MS` after the
- * first message it covers.
+ * Queue hints from one Evolution delivery: one statement per chat, fanned out
+ * to every webhook on the connection whose allowlist admits it. A `pending` row
+ * never claimed (`attempts = 0`) absorbs later messages and keeps its `due_at`,
+ * so a hint goes out at most `DEBOUNCE_MS` after the first message it covers.
  *
- * A row that was claimed is never folded into: the receiver may already have
- * its id (attempt 1 arrived, our side saw a timeout) and would drop the resend
- * as a duplicate, so new messages there would never wake it. They start a new
- * row, new id, which is never due before `DEBOUNCE_MS` after the chat's last
- * claim (`claimed_at`) — one hint per window per chat even while one is in
- * flight — nor before the chat's retrying row, so it can't overtake that row's
- * back-off and hit a failing receiver on a second timer.
+ * A claimed row is never folded into: the receiver may already hold its id and
+ * would drop a resend as a duplicate. New messages get a new row and id, due no
+ * earlier than `DEBOUNCE_MS` after the chat's last claim and not before the
+ * chat's retrying row, so it can't overtake that back-off.
  *
- * Scope is not decided here — delivery re-reads it — but webhooks on revoked
- * or expired tokens are skipped so they don't queue rows only to drop them.
- *
- * Never throws: Evolution gets its 200 whatever happens. Returns rows touched.
- * Without the secret queues nothing (the route is then unauthenticated).
+ * Scope is decided at delivery; webhooks on revoked or expired tokens are
+ * skipped here. Never throws (Evolution gets its 200); returns rows touched,
+ * and queues nothing without the secret.
  */
 export async function enqueueMessageHints(instanceName: string, hints: MessageHint[]): Promise<number> {
   if (hints.length === 0 || !messageWebhooksAvailable()) return 0
@@ -553,11 +510,7 @@ type Finish = {
   lastError?: string
 }
 
-/**
- * A row as one claim took it. `lease_owner` is minted per claim and `attempts`
- * moves with every claim, so together they name this claim and no other:
- * every write closing the row is fenced on both.
- */
+/** A row as one claim took it: `lease_owner` is minted per claim and `attempts` moves with every claim, so every closing write is fenced on both. */
 export interface ClaimedEvent extends AppMessageWebhookEvent {
   lease_owner: string
 }
@@ -583,10 +536,7 @@ async function finish(e: ClaimedEvent, f: Finish): Promise<void> {
   if (result.count === 0) claimLost(e)
 }
 
-/**
- * The last check before dialling: this claim still holds the row and its
- * lease has not lapsed (by the DB's clock, which the claim used too).
- */
+/** Last check before dialling: this claim still holds the row and its lease hasn't lapsed (DB clock). */
 async function claimStillLive(e: ClaimedEvent): Promise<boolean> {
   const sql = await appDb()
   const rows = await sql`
@@ -600,10 +550,8 @@ async function claimStillLive(e: ClaimedEvent): Promise<boolean> {
 }
 
 /**
- * Put a claimed row back in the queue for a retry after `delayMs`, id and
- * content unchanged: the receiver may already hold this `webhook-id`, so nothing
- * new may ride on it. Messages that arrived meanwhile have their own row (with
- * `attempts >= 1` this one is outside the coalescing index). Fenced on the claim.
+ * Back to the queue for a retry after `delayMs`, id and content unchanged (the
+ * receiver may hold this `webhook-id`). Newer messages have their own row.
  */
 async function backToPending(
   e: ClaimedEvent,
@@ -636,18 +584,13 @@ async function recordAttempt(
     VALUES (${e.id}, ${e.webhook}, ${e.attempts}, ${outcome.statusCode ?? null},
             ${outcome.error === undefined ? null : clip(outcome.error)}, ${Math.round(outcome.durationMs)})
   `.catch((error) => {
-    // History only; the row's own status is what matters.
     log(`could not record an attempt for event ${e.id}:`, error)
   })
 }
 
 const MESSAGE_DB_UNAVAILABLE = 'message database not available'
 
-/**
- * Why a token no longer gets hints, or the connection to read for the live
- * check when it does. Throws on a read failure: retried, never dropped (an
- * outage is not a revocation).
- */
+/** Why a token no longer gets hints, or the connection to live-read when it does. Throws on a read failure: retried, an outage isn't a revocation. */
 async function refusalFor(
   webhook: AppMessageWebhook,
   e: AppMessageWebhookEvent,
@@ -690,13 +633,10 @@ async function refusalFor(
 const LIVE_READ_SLACK_S = 1
 
 /**
- * Payload = hint, live read = fact: the event's chat holds a received message
- * stamped at or after the event's first one. Delivery is ≥ DEBOUNCE_MS after
- * the upsert Evolution sent once the row was written, so one miss is a real miss.
- *
- * Reads the event's own chat only: that is where Evolution stored what it
- * reported, `refusalFor` has required it in scope (so read-messages on it
- * returns those rows), and the partner's rows can't confirm a hint about it.
+ * Live read: the event's chat holds a received message stamped at or after the
+ * event's first. Delivery is >= DEBOUNCE_MS after the upsert, so one miss is a
+ * real miss. Reads only the event's own chat: refusalFor required it in scope,
+ * and the partner's rows can't confirm a hint about it.
  */
 async function liveReadFinding(
   instance: AppInstance,
@@ -718,18 +658,13 @@ type PostOutcome =
 const workDeadlineError = `delivery ran past its ${DELIVERY_WORK_DEADLINE_MS / 1000} s deadline`
 
 /**
- * One POST, dialled at `address` — the one the guard approved for this
- * delivery — the same pinning as send-image.ts' `getPinned`, so nothing can
- * rebind between check and dial. Redirects are not followed.
+ * One POST dialled at `address`, the one the guard approved (pinned, as
+ * send-image.ts' `getPinned`); no redirects. Not async, so a caller that just
+ * passed its claim fence dials with nothing awaited between.
  *
- * Not async: the request is created synchronously, so a caller that has just
- * passed its claim fence dials with nothing awaited in between.
- *
- * The status line is the answer: the outcome resolves as soon as the response
- * headers arrive, so a 2xx whose body trickles is a delivery, not a timeout.
- * The body is then drained in the background (so the exchange can finish),
- * discarded, cut at `MAX_RESPONSE_BYTES` or by either deadline's abort, and
- * the socket destroyed; anything going wrong after that is ignored.
+ * Resolves at the response headers (a 2xx with a trickling body is a delivery);
+ * the body is then drained in the background and dropped, cut at
+ * `MAX_RESPONSE_BYTES` or either deadline's abort.
  */
 function postPinned(
   rawUrl: string,
@@ -795,15 +730,13 @@ function postPinned(
 }
 
 /**
- * Deliver one claimed row and close it. `signal` fires at the claim's work
- * deadline: from then on nothing is dialled and the row is closed as a
- * retryable timeout (fenced, so a claim already lost writes nothing). Throws
- * only when it could not even close it.
+ * Deliver one claimed row and close it. `signal` fires at the work deadline:
+ * from then on nothing is dialled and the row closes as a retryable timeout
+ * (fenced, so a lost claim writes nothing). Throws only if it can't close it.
  *
- * Order matters: the slow, unbounded part (the guard's DNS) runs first, then
- * the token and chat are authorized, then the message DB confirms the hint,
- * then the claim is fenced, then the dial — so a revocation or a reclaim that
- * happened while DNS stalled is seen before anything is sent.
+ * Order matters: the slow part (guard DNS) first, then authorization, the live
+ * read, the claim fence, the dial; a revoke or reclaim during a DNS stall is
+ * seen before anything is sent.
  */
 export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promise<void> {
   const sql = await appDb()
@@ -815,7 +748,6 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
   const what = `event ${e.id} (webhook ${webhook.token_id})`
   const timedOut = () => retryOrFail(e, { lastError: `${workDeadlineError}, nothing sent` })
 
-  // A row reclaimed after crashes keeps counting attempts; stop it somewhere.
   if (e.attempts > MAX_DELIVERY_ATTEMPTS) {
     await finish(e, { status: 'failed', lastError: 'gave up: delivery never finished' })
     return
@@ -862,7 +794,6 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     return
   }
 
-  // 3. Live read: the message DB confirms the hint before anything is sent.
   let finding: Awaited<ReturnType<typeof liveReadFinding>>
   try {
     finding = await liveReadFinding(decision.instance, e, signal)
@@ -990,34 +921,22 @@ async function retryOrFail(
 }
 
 /**
- * Claim up to `limit` due rows — pending ones, and delivering ones whose lease
- * lapsed (a worker that died or stalled mid-delivery). Each claim mints its
- * own `lease_owner`, so a stalled run's fenced writes can't match a later
- * claim of the same row, even in the same process.
+ * Claim up to `limit` due rows: pending ones, and delivering ones whose lease
+ * lapsed. Each claim mints its own `lease_owner`, so a stalled run's fenced
+ * writes can't match a later claim of the same row, even in one process.
  *
- * **The per-webhook rate cap is spent here**, so a busy account can't flood its
- * receiver: a webhook gets at most `WEBHOOK_RATE_PER_MINUTE` minus its POSTs in
- * the last minute (`message_webhook_attempts`) minus its rows in flight (live
- * lease — claimed, not yet recorded). Rows beyond that stay `pending` for a
- * later pass; waiting is ours, not the receiver's failure, so it costs no
- * attempt. **So is the per-connection cap** (`CONNECTION_RATE_PER_MINUTE`, same
- * arithmetic over every webhook on the connection): per-webhook alone let N
- * tokens on one connection send N × 30/min. Checking per delivery instead let concurrent deliveries — in one
- * process or across replicas — read the same count and all go.
+ * **Rate caps are spent here**: a webhook gets `WEBHOOK_RATE_PER_MINUTE` minus
+ * its POSTs in the last minute minus its rows in flight, and likewise per
+ * connection (`CONNECTION_RATE_PER_MINUTE`, over every webhook on it). Rows
+ * beyond stay `pending` at no attempt cost. Checking per delivery instead let
+ * concurrent deliveries read the same count and all go.
  *
- * Claims are serialized by a transaction-scoped advisory lock, every replica
- * on one key: each claimer reads the counts in a fresh snapshot taken after the
- * previous claim committed. The window query takes no row locks (they can't
- * mix with window functions, and the lock already excludes other claimers);
- * the outer UPDATE re-checks the due/lapsed condition, so a row finished or
- * re-queued meanwhile by a delivery is re-evaluated (EvalPlanQual) and left
- * alone. A row reclaimed after crashes keeps counting attempts, and
- * deliverEvent fails it past `MAX_DELIVERY_ATTEMPTS`, so a lapsed lease can't
- * loop for ever.
- *
- * `lease_until` and `claimed_at` take `clock_timestamp()`, not `now()`: `now()`
- * is the transaction's start, before the advisory-lock wait, and would hand
- * out a lease already partly spent.
+ * Claims are serialized by a transaction-scoped advisory lock, so each claimer
+ * counts in a snapshot taken after the previous claim committed. The window
+ * query takes no row locks; the outer UPDATE re-checks due/lapsed (EvalPlanQual).
+ * Reclaimed rows keep counting attempts; deliverEvent fails one past
+ * `MAX_DELIVERY_ATTEMPTS`. Timestamps use `clock_timestamp()`: `now()` predates
+ * the lock wait and would hand out a lease already partly spent.
  */
 export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<ClaimedEvent[]> {
   const sql = await appDb()
@@ -1099,12 +1018,10 @@ export function resetHeldExpiryThrottleForTests(): void {
 }
 
 /**
- * Without the secret: drop rows held past `HELD_EXPIRY`, one UPDATE, at most
- * once a minute per process. Held rather than dropped at once, so a secret set
- * at the next deploy loses nothing; a day bounds it, since a hint that old is
- * stale anyway (the extractor refuses payloads > 24 h old). Also takes rows a
- * previous process left `delivering` — nothing reclaims them while unavailable.
- * Rides `message_webhook_events_due` (pending/delivering only). Returns rows dropped.
+ * Without the secret: drop rows held past `HELD_EXPIRY` (one UPDATE, at most
+ * once a minute per process). Held, not dropped at once, so a secret set at the
+ * next deploy loses nothing; a hint older than a day is stale anyway. Also takes
+ * rows a previous process left `delivering`. Returns rows dropped.
  */
 export async function expireHeldMessageWebhookEvents(): Promise<number> {
   const now = Date.now()
@@ -1133,7 +1050,6 @@ export async function runMessageWebhookWorker(limit = CLAIM_LIMIT): Promise<numb
   }
   const claimed = await claimMessageWebhookEvents(limit)
   if (claimed.length === 0) return 0
-  // Armed as the claim returns, i.e. just after its lease began.
   const work = claimed.map(e => ({ e, signal: AbortSignal.timeout(DELIVERY_WORK_DEADLINE_MS) }))
 
   // The signal is what stops a delivery; this outer bound only stops waiting
@@ -1180,7 +1096,6 @@ async function drive(): Promise<void> {
   try {
     do {
       again = false
-      // A full batch probably left more behind.
       if (await runMessageWebhookWorker() >= CLAIM_LIMIT) again = true
     } while (again && timer)
   }

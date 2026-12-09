@@ -257,18 +257,11 @@ export async function resolveMcpAuth(event: H3Event): Promise<McpAuth | undefine
 }
 
 /**
- * The same decision as `resolveMcpAuth`, for a caller that holds a token id
- * rather than a presented secret — outbound message webhooks (#381), which
- * deliver only while the token they belong to would still answer an MCP
- * request. One rule, so revoking, unassigning or removing someone stops their
- * webhook exactly as it stops their connector.
- *
- * Not a use of the token: `last_used_at` is left alone. No URL is involved,
- * so there is no pinned connection to check.
- *
- * A read failure **throws** (the raw error), never `undefined` — the rule of
- * every auth read: an outage is not a revocation, and a delivery that read
- * one as such would drop the event.
+ * `resolveMcpAuth`'s decision for a caller holding a token id, not a secret
+ * (outbound message webhooks, #381): one rule, so whatever stops a connector
+ * stops its webhook. Not a use of the token (`last_used_at` untouched); no URL,
+ * so no pinned-connection check. A read failure **throws**: an outage is not
+ * a revocation.
  */
 export async function authorizeToken(tokenId: string): Promise<McpAuth | undefined> {
   const { record, instance } = await loadTokenFacts({ id: tokenId })
@@ -277,9 +270,8 @@ export async function authorizeToken(tokenId: string): Promise<McpAuth | undefin
 }
 
 /**
- * One query for the token and the facts about its holder, then the instance
- * row by primary key. Throws on any read failure; each caller decides what an
- * outage means on its surface.
+ * The token and its holder's facts in one query, then the instance by primary
+ * key. Throws on a read failure; each caller decides what an outage means.
  */
 async function loadTokenFacts(
   where: { hash: string } | { id: string },
@@ -310,10 +302,9 @@ async function loadTokenFacts(
 }
 
 /**
- * Everything after the row is read: whether the token, its holder and its
- * connection still add up to a working credential, and the per-kind `McpAuth`
- * when they do. Shared by `resolveMcpAuth` and `authorizeToken`, so the two
- * cannot disagree. No I/O but logs.
+ * Whether the token, its holder and its connection still add up to a working
+ * credential, and the per-kind `McpAuth` if so. Shared by `resolveMcpAuth` and
+ * `authorizeToken` so they can't disagree. No I/O but logs.
  */
 function authorizeTokenFacts(record: McpTokenFacts, instance: AppInstance | undefined): McpAuth | undefined {
   if (record.revoked) return undefined

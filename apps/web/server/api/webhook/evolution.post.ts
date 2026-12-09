@@ -12,14 +12,10 @@ import type { AppInstance } from '~~/server/utils/app-db'
  *
  * - `connection.update`: notice that a connection's state may have changed and
  *   hand it to `evaluateConnectionHealth`.
- * - `messages.upsert`: queue "new messages in this chat" hints for the
- *   connection's outbound message webhooks (#381, message-webhooks.ts).
- *   Registered only on connections that have one (`registerConnectionWebhook`),
- *   and only with NUXT_WEBHOOK_SECRET set — without it a delivery is acked
- *   and dropped, since anyone could post one.
- *   Only which chat and when are read — never content, pushName or ids — and
- *   none of it rides our own webhook: the receiver's agent reads through
- *   read-messages, and every delivery re-checks the token it belongs to.
+ * - `messages.upsert`: queue hints for the connection's outbound message
+ *   webhooks (#381, message-webhooks.ts). Subscribed only on connections that
+ *   have one, and only with NUXT_WEBHOOK_SECRET set (else acked and dropped:
+ *   anyone could post one). Only which chat and when are read, never content.
  *
  * Nothing else is dispatched — `messages.set` (history import at pairing, not
  * news) or a `QRCODE_UPDATED` delivery is acked and dropped.
@@ -70,10 +66,8 @@ export default defineEventHandler(async (event) => {
 
   const payload = await readBody<{ event?: string, instance?: string }>(event)
 
-  // New messages: queue hints, ack. Undefined for every other event. Reached
-  // only past the secret check above; the instance name is still matched
-  // against WhatsApp rows that have a webhook on, so a foreign name queues
-  // nothing. Neither call throws.
+  // New messages: queue hints, ack. The instance name is matched against
+  // WhatsApp rows with a webhook on, so a foreign name queues nothing.
   let messages: ReturnType<typeof extractMessageHints>
   try {
     messages = extractMessageHints(payload, Date.now())
@@ -87,10 +81,9 @@ export default defineEventHandler(async (event) => {
     // No secret = this route is unauthenticated, so message hints are refused
     // (fail closed, message-webhooks.ts); acked so Evolution doesn't retry.
     if (!messageWebhooksAvailable()) return { ok: true }
-    // Bounded: Evolution delivers its events one after another, so a stuck app
-    // DB holding this call open would stall every later event, connection
-    // updates included. Past the deadline the hint is lost — Evolution would
-    // not retry a 200 anyway — and a late enqueue landing after it is harmless.
+    // Bounded: Evolution delivers events one after another, so a stuck app DB
+    // would stall every later one. Past the deadline the hint is lost (a 200
+    // isn't retried anyway); a late enqueue is harmless.
     try {
       await withDeadline(enqueueMessageHints(messages.instance, messages.hints), ENQUEUE_DEADLINE_MS, 'queue message hints')
     }

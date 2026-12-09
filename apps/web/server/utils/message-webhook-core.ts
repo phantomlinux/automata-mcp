@@ -1,29 +1,18 @@
 /**
- * The pure half of outbound message webhooks (#381,
- * docs/plans/message-webhooks.md): which Evolution deliveries become hints,
- * how a hint body is signed and shaped, retry arithmetic, allowlist matching
- * and header validation. No imports but node:crypto, so `pnpm test:webhooks`
- * loads it in plain Node; message-webhooks.ts holds the I/O.
- *
- * A hint says *that* a chat has new messages, never *what* they say. The
- * receiver wakes an agent, which reads through read-messages with the same
- * token, so scope is decided there and nothing readable leaves in the body.
+ * The pure half of outbound message webhooks (#381, docs/plans/message-webhooks.md):
+ * hint extraction, signing, retry arithmetic, allowlist and header checks. Only
+ * node:crypto is imported, so `pnpm test:webhooks` loads it in plain Node;
+ * message-webhooks.ts holds the I/O. A hint says *that* a chat has news, never
+ * *what* — the woken agent reads through read-messages, where scope is decided.
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
-/** Coalescing window: messages in one chat within it become one hint. */
 export const DEBOUNCE_MS = 10_000
-/** Per-webhook cap on deliveries, so a busy account can't flood a receiver. */
 export const WEBHOOK_RATE_PER_MINUTE = 30
-/**
- * Per-connection cap on deliveries, across every token's webhook on it: the
- * per-webhook cap alone multiplies with the number of tokens.
- */
+/** Across every token's webhook on a connection: the per-webhook cap alone multiplies with the token count. */
 export const CONNECTION_RATE_PER_MINUTE = WEBHOOK_RATE_PER_MINUTE
-/** Default for `NUXT_MESSAGE_WEBHOOKS_PER_ORG`: webhooks per organization. */
 export const DEFAULT_WEBHOOKS_PER_ORG = 10
-/** Default for `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION`: enabled webhooks per connection. */
 export const DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION = 3
 
 /**
@@ -36,35 +25,24 @@ export function webhookLimit(value: unknown, fallback: number): number {
   if (!Number.isFinite(parsed) || parsed < 0) return fallback
   return Math.floor(parsed)
 }
-/** Whole POST, body included (user-chosen server; same reason as deadline.ts). */
 export const DELIVERY_DEADLINE_MS = 10_000
-/**
- * One claimed delivery's whole run — auth reads, the guard's DNS, the POST —
- * after which its AbortSignal fires and nothing more is dialled.
- */
+/** One claimed delivery's whole run (auth reads, DNS, POST); then its AbortSignal fires. */
 export const DELIVERY_WORK_DEADLINE_MS = DELIVERY_DEADLINE_MS + 20_000
-/**
- * Room after the work deadline for the closing write, before the outer
- * per-item net gives up waiting on it.
- */
+/** Room after the work deadline for the closing write. */
 export const DELIVERY_FINISH_MARGIN_MS = 10_000
 /**
- * A claimed event's lease. Must exceed DELIVERY_WORK_DEADLINE_MS +
- * DELIVERY_FINISH_MARGIN_MS: a delivery is cancelled, and its closing write
- * attempted, while its claim is still the live one.
+ * A claim's lease. Must exceed work deadline + finish margin, so a cancelled
+ * delivery's closing write still lands while its claim is live.
  */
 export const LEASE_MS = 60_000
-/** Tries per event before it is `failed`. */
 export const MAX_DELIVERY_ATTEMPTS = 6
 
 /** Messages per Evolution delivery looked at; the rest of a giant batch is dropped. */
 const MAX_ITEMS = 500
-/** Older than this = history-like replay, not news. */
 const STALE_MS = 24 * 60 * 60 * 1000
 /**
- * The only chat shapes a hint may name: phone chat, group (old
- * `creator-time` ids included) and LID chat. The chat id reaches a
- * receiver's prompt, so a forged or odd `remoteJid` is skipped, never passed on.
+ * The only chat shapes a hint may name (phone, group incl. old `creator-time`,
+ * LID): the id reaches a receiver's prompt, so odd values are skipped.
  */
 const CHAT_JID_SHAPES = [
   /^\d{5,20}@s\.whatsapp\.net$/,
@@ -72,17 +50,11 @@ const CHAT_JID_SHAPES = [
   /^\d{5,40}@lid$/,
 ]
 /**
- * Control records read-messages drops (classifyContent in chats.ts): nothing
- * new to read, so no wake-up. Decided on the unwrapped payload's keys;
- * `messageType` (Baileys' first-key guess) settles it only when it names one
- * of these — a wrapper type alone says nothing.
+ * Control records read-messages drops (classifyContent in chats.ts): no wake-up.
+ * Decided on the unwrapped keys; `messageType` counts only when it names one.
  */
 const CONTROL_TYPES = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage'])
-/**
- * `{ message: Message }` wrappers: Baileys' normalizeMessageContent set plus
- * associatedChildMessage (WRAPPER_KEYS in chats.ts). A reaction or a
- * deletion can arrive inside any of them.
- */
+/** `{ message }` wrappers (Baileys normalizeMessageContent + associatedChildMessage, as WRAPPER_KEYS in chats.ts). */
 const WRAPPER_KEYS: ReadonlySet<string> = new Set([
   'ephemeralMessage',
   'viewOnceMessage',
@@ -99,9 +71,7 @@ const BACKOFF_CAP_MS = 30 * 60 * 1000
 export interface MessageHint {
   /** The literal `key.remoteJid` — what token scope and read-messages match. */
   chatJid: string
-  /** Earliest message in the batch for this chat, ISO. */
   firstMessageAt: string
-  /** Latest message in the batch for this chat, ISO. */
   messageAt: string
   count: number
 }
@@ -111,7 +81,6 @@ type Rec = Record<string, unknown>
 const isRecord = (value: unknown): value is Rec =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** One of the strict chat shapes a hint may name — the only ones it ever does. */
 export function isHintChatJid(value: unknown): value is string {
   return typeof value === 'string' && CHAT_JID_SHAPES.some(shape => shape.test(value))
 }
@@ -129,11 +98,7 @@ function timestampSeconds(value: unknown): number | undefined {
 // messageContextInfo rides beside the content; it says nothing about what it is.
 const contentKeys = (message: Rec): string[] => Object.keys(message).filter(k => k !== 'messageContextInfo')
 
-/**
- * The content inside known wrappers, at most `maxDepth` levels down. Deeper
- * nesting stays wrapped and so reads as an ordinary message: a spurious wake
- * is harmless, a lost one is not.
- */
+/** Content inside known wrappers, `maxDepth` deep; deeper stays wrapped = an ordinary message (a spurious wake beats a lost one). */
 export function unwrapMessage(message: Rec, maxDepth = 4): Rec {
   let current = message
   for (let depth = 0; depth < maxDepth; depth++) {
@@ -146,11 +111,7 @@ export function unwrapMessage(message: Rec, maxDepth = 4): Rec {
   return current
 }
 
-/**
- * Edits: a top-level protocolMessage (type-14 edit included) is filtered like
- * any control record; an editedMessage wrapper passes around ordinary content
- * and is filtered around a control record.
- */
+/** Edits: a top-level protocolMessage is control; editedMessage passes around ordinary content, not around control. */
 function isControl(item: Rec): boolean {
   if (typeof item.messageType === 'string' && CONTROL_TYPES.has(item.messageType)) return true
   if (!isRecord(item.message)) return false
@@ -159,13 +120,9 @@ function isControl(item: Rec): boolean {
 }
 
 /**
- * The chats an Evolution `messages.upsert` delivery says have news, one hint
- * per chat. `undefined` for any other event — `messages.set` (history import
- * at pairing) explicitly, since a phone's whole history is not news.
- *
- * Payload = hint, as for connection.update: nothing here is trusted beyond
- * "look at this chat". Content, pushName, message ids and remoteJidAlt are
- * never read — LID ↔ phone is the message DB's answer, not the payload's.
+ * The chats an Evolution `messages.upsert` says have news, one hint per chat;
+ * `undefined` for other events (`messages.set` is history import, not news).
+ * Payload = hint: content, pushName, ids and remoteJidAlt are never read.
  */
 export function extractMessageHints(payload: unknown, nowMs: number): { instance: string, hints: MessageHint[] } | undefined {
   if (!isRecord(payload)) return undefined
@@ -234,11 +191,7 @@ export function signWebhook(secret: string, id: string, timestampSec: number, bo
   return `v1,${mac}`
 }
 
-/**
- * Receiver-side check, here for tests and docs. Timestamp outside `toleranceSec`
- * either way = false (replay). Several space-separated signatures accepted —
- * how a sender rotates secrets.
- */
+/** Receiver-side check, for tests and docs: replay window both ways; several space-separated signatures accepted (secret rotation). */
 export function verifyWebhook(
   secret: string,
   headers: { id: string, timestamp: string, signature: string },
@@ -258,18 +211,13 @@ export function verifyWebhook(
   return false
 }
 
-/** Shown once at creation, stored plain like other connection secrets. */
 export function mintSigningSecret(): string {
   return `whsec_${randomBytes(32).toString('base64')}`
 }
 
 // ── retries ────────────────────────────────────────────────────────────────
 
-/**
- * Wait before retry number `attempt` (1 = after the first failure): 15 s
- * doubling, ±20% jitter so a receiver's outage doesn't end in a stampede,
- * never above 30 min.
- */
+/** Wait before retry `attempt` (1 = after the first failure): 15 s doubling, ±20% jitter, capped at 30 min. */
 export function retryDelayMs(attempt: number, random: () => number = Math.random): number {
   const n = Math.max(1, Math.floor(attempt))
   const base = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (n - 1))
@@ -277,11 +225,7 @@ export function retryDelayMs(attempt: number, random: () => number = Math.random
   return Math.round(Math.min(BACKOFF_CAP_MS, jittered))
 }
 
-/**
- * Worth trying again: timeouts, rate limits, server errors. Other 4xx = the
- * receiver refused this request and would refuse it again; 3xx = we don't
- * follow redirects (each hop would need the address guard again).
- */
+/** Timeouts, rate limits, server errors. Other 4xx would be refused again; 3xx isn't followed (each hop needs the guard). */
 export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
 }
@@ -295,7 +239,6 @@ export function isRetryableStatus(status: number): boolean {
 export const GUARD_REFUSED = 'receiver address refused by the SSRF guard'
 export const GUARD_UNRESOLVED = 'receiver name did not resolve'
 
-/** A delivery-time `assertPublicUrl` refusal, by net-guard's known phrase. */
 export function guardRefusalText(error: unknown): string {
   const message = isRecord(error) && typeof error.message === 'string' ? error.message : ''
   return /does not resolve/.test(message) ? GUARD_UNRESOLVED : GUARD_REFUSED
@@ -344,12 +287,7 @@ export function isDeadlock(error: unknown): boolean {
   return isRecord(error) && error.code === '40P01'
 }
 
-/**
- * Run `work`, again up to `DEADLOCK_RETRIES` times when it fails with 40P01
- * after a jittered pause ≤ `DEADLOCK_MAX_DELAY_MS`, while a pause would still
- * end before `deadlineMs` (epoch ms). Any other error, or the last deadlock,
- * is thrown as is.
- */
+/** Run `work`; retry on 40P01 up to `DEADLOCK_RETRIES` times after a jittered pause, while it ends before `deadlineMs`. Other errors throw. */
 export async function retryOnDeadlock<T>(
   work: () => Promise<T>,
   deadlineMs: number,
@@ -372,12 +310,7 @@ export async function retryOnDeadlock<T>(
 
 // ── cancellation ───────────────────────────────────────────────────────────
 
-/**
- * Settle like `work`, or reject with the signal's reason as soon as it aborts.
- * For work that takes no signal itself (net-guard's DNS lookup has no
- * timeout): the waiting stops, the work is abandoned and its late outcome
- * swallowed. The abort listener is removed once settled either way.
- */
+/** Settle like `work`, or reject with the signal's reason on abort — for work that takes no signal (net-guard's DNS). The late outcome is swallowed. */
 export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     work.catch(() => {})
@@ -401,10 +334,7 @@ export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> 
 
 // ── body ───────────────────────────────────────────────────────────────────
 
-/**
- * Fixed text, never interpolated: nothing from a payload — which a stranger
- * can write into a chat — reaches the agent's prompt through it.
- */
+/** Fixed text: nothing a stranger can write into a chat reaches the agent's prompt through it. */
 export const HINT_TEXT = 'New WhatsApp messages arrived in this chat. Call read-messages with jid set to chatJid (and since, to read only the new ones) using the same connector token. This notification carries no message content.'
 
 export function buildHintBody(e: {
@@ -448,15 +378,10 @@ export type ChatAdmission =
   | { ok: false, reason: 'scope' | 'partner-only' | 'allowlist' }
 
 /**
- * Whether a hint about `chatJid` may go out, given the token's literal chat
- * scope, the webhook's allowlist and `partner` — the same person's other id
- * from the message DB's LID links (whatsapp-identity.ts), never the payload.
- *
- * Scope stays literal on the event's chat: its new rows are stored under it,
- * and read-messages returns them only when it is in scope (a link never lets
- * a token read the other half — expandChat). Partner in scope, chat not = the
- * agent would wake to nothing it can read: `partner-only`, its own reason.
- * The allowlist is the owner's narrowing of one person: either id admits.
+ * Whether a hint about `chatJid` may go out. Scope stays literal on the event's
+ * chat (a link never lets a token read the other half — expandChat), so
+ * partner-in-scope-only is its own refusal. `partner` comes from the message
+ * DB's LID links, never the payload; either id on the allowlist admits.
  */
 export function admitChat(a: {
   chatJid: string
@@ -480,7 +405,6 @@ const RESERVED_HEADERS = new Set([
   'webhook-id', 'webhook-timestamp', 'webhook-signature', 'user-agent',
 ])
 
-/** The owner's auth header name: an error to show, or `undefined` when fine. */
 export function validateHeaderName(name: string): string | undefined {
   if (!name) return 'Header name is empty.'
   if (name.length > 64) return 'Header name is longer than 64 characters.'
