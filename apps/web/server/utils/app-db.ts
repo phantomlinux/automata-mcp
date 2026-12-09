@@ -584,6 +584,8 @@ export interface AppMessageWebhookAttempt {
   /** bigint identity; postgres.js returns int8 as a string. */
   id: string
   event: string
+  /** The event's webhook (= token id), for the claim's per-minute count. */
+  webhook: string
   attempt: number
   at: string
   status_code?: number

@@ -190,13 +190,21 @@ From Evolution's `messages.upsert` only. Skipped:
 - **Coalescing.** Messages in one chat within **10 seconds** become one notice,
   with `count` saying how many; a chat produces at most one notice per 10 s even
   while the previous one is still being delivered.
-- **Cap.** At most **30 deliveries per minute per webhook**. Over it, a notice
-  waits (10 s at a time) — postponed, not failed, not counted as an attempt.
+- **Cap.** At most **30 deliveries per minute per webhook**, enforced when a
+  notice is picked for delivery — across every replica, not per replica. Over
+  it, a notice stays queued until a later pass has room — postponed, not
+  failed, not counted as an attempt.
 - **Retries.** Up to **6 attempts** per notice, waits starting at **15 s** and
   doubling (±20%), never more than **30 minutes**. Retried: no answer within
   10 s, a connection failure, `408`, `425`, `429`, any `5xx`. Not retried —
   **failed** at once: a redirect (`3xx`; redirects are never followed), any other
-  `4xx`, and an address the guard now refuses.
+  `4xx`, and an address the guard now refuses. Your answer is the status line:
+  a `2xx` counts as delivered as soon as its headers arrive, however slowly the
+  body follows (it is read and discarded).
+- **A retry keeps its `webhook-id`**, even when new messages arrive in the
+  chat meanwhile: they fold into the notice waiting to be retried (its `count`
+  and `until` grow) and wait for its back-off, rather than going out sooner as
+  a new notice to a receiver that is failing.
 
 ## Where it may point
 

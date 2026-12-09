@@ -1112,9 +1112,6 @@ export const APP_MIGRATIONS: AppMigration[] = [
       -- The worker's claim: due rows, plus delivering rows whose lease lapsed.
       CREATE INDEX message_webhook_events_due
         ON app.message_webhook_events (due_at) WHERE status IN ('pending', 'delivering');
-      -- Per-webhook rate cap counts deliveries in the last minute.
-      CREATE INDEX message_webhook_events_delivered
-        ON app.message_webhook_events (webhook, delivered_at) WHERE delivered_at IS NOT NULL;
       -- Enqueue's spacing read: the chat's latest claim.
       CREATE INDEX message_webhook_events_claimed
         ON app.message_webhook_events (webhook, chat_jid, claimed_at) WHERE claimed_at IS NOT NULL;
@@ -1123,10 +1120,13 @@ export const APP_MIGRATIONS: AppMigration[] = [
         ON app.message_webhook_events (webhook, created DESC);
 
       -- One row per POST tried, for the deliveries view. status_code NULL =
-      -- no answer (refused address, timeout, network error).
+      -- no answer (refused address, timeout, network error). webhook is
+      -- denormalised from the event so the claim can count a webhook's POSTs
+      -- in the last minute (the per-webhook rate cap) with one index range.
       CREATE TABLE app.message_webhook_attempts (
         id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         event       uuid NOT NULL REFERENCES app.message_webhook_events (id) ON DELETE CASCADE,
+        webhook     text NOT NULL REFERENCES app.message_webhooks (token_id) ON DELETE CASCADE,
         attempt     integer NOT NULL,
         at          timestamptz NOT NULL DEFAULT now(),
         status_code integer,
@@ -1134,6 +1134,8 @@ export const APP_MIGRATIONS: AppMigration[] = [
         duration_ms integer
       );
       CREATE INDEX message_webhook_attempts_event ON app.message_webhook_attempts (event, attempt);
+      -- The claim's rate-cap read: this webhook's attempts in the last minute.
+      CREATE INDEX message_webhook_attempts_webhook_at ON app.message_webhook_attempts (webhook, at);
     `,
   },
 ]

@@ -31,8 +31,9 @@ import {
  * api/webhook/evolution.post.ts, which turns it into hints and queues one
  * `pending` row per (webhook, chat) in `app.message_webhook_events` — later
  * messages in that chat fold into it until it is due. A per-process worker
- * claims due rows with `FOR UPDATE SKIP LOCKED` under a lease, so replicas
- * share the queue without delivering one row twice at once.
+ * claims due rows under a lease — claims serialized across replicas by an
+ * advisory lock, which is also where the per-webhook rate cap is spent — so
+ * replicas share the queue without delivering one row twice at once.
  *
  * **Payload = hint, live read = fact, twice over.** Evolution's delivery is
  * unsigned, so it only ever says "look at this chat"; and the POST we send
@@ -60,8 +61,19 @@ const MAX_HEADER_VALUE = 4096
 const MAX_URL = 2000
 /** Response body read before the socket is dropped; we never look at it. */
 const MAX_RESPONSE_BYTES = 64 * 1024
-/** A delivery postponed by the rate cap waits this long; not an attempt. */
-const RATE_RETRY_MS = 10_000
+/**
+ * `pg_advisory_xact_lock` key serializing claims across every replica, so the
+ * per-webhook rate cap is read and spent by one claimer at a time. Arbitrary,
+ * fixed, distinct from app-db.ts' migration key and signup-policy.ts' one.
+ */
+const CLAIM_LOCK = '7204118533901381'
+/**
+ * Evolution's `MESSAGES_UPSERT` delivery waits at most this long for the
+ * enqueue. A stuck app DB must not hold Evolution's webhook call open: it
+ * delivers its events one after another, so a hang here would stall every
+ * later one (connection updates included).
+ */
+export const ENQUEUE_DEADLINE_MS = 3_000
 /** How long finished rows (and their attempts) stay for the deliveries view. */
 const EVENT_RETENTION = '7 days'
 /** Worker tick; enqueue kicks it as well, so this is only the floor. */
@@ -419,54 +431,65 @@ async function finish(owner: string, id: string, f: Finish): Promise<boolean> {
 }
 
 /**
- * Put a claimed row back in the queue — a retry, or postponed by the rate cap
- * (`refund`: not an attempt). The chat may have a new `pending` row by now
- * (enqueue starts one while this was `delivering`), and the partial unique
- * index allows one: then this row folds into that one and is `dropped` as
- * merged, one transaction. An enqueue landing between the read and the write
- * raises 23505; the next pass sees its row and merges.
+ * Put a claimed row back in the queue for a retry after `delayMs`.
+ *
+ * The chat may have a new `pending` row by now (enqueue starts one while this
+ * was `delivering`), and the partial unique index allows only one. Then that
+ * row folds into **this** one and is `dropped` as merged — never the other way
+ * round: this row's id is the `webhook-id` the receiver has already seen and
+ * dedupes on, and its `attempts` is what bounds the retries. The new messages
+ * wait for this row's back-off rather than letting a failing receiver be hit
+ * again at the debounce pace.
+ *
+ * One transaction, in an order the partial unique index allows: this row is
+ * locked and its lease checked first (a lapsed worker must not drop someone
+ * else's messages), the other row dropped (fenced: still pending), and only
+ * then this row set back to `pending`. An enqueue landing in between raises
+ * 23505 on the last write; the next pass sees its row and merges it.
  */
 async function backToPending(
   owner: string,
   e: AppMessageWebhookEvent,
   delayMs: number,
-  opts: { refund?: boolean, lastStatus?: number, lastError?: string } = {},
+  opts: { lastStatus?: number, lastError?: string } = {},
 ): Promise<void> {
   const sql = await appDb()
   const lastError = opts.lastError === undefined ? null : clip(opts.lastError)
+  type Folded = Pick<AppMessageWebhookEvent, 'id' | 'message_count' | 'first_message_at' | 'last_message_at' | 'chat_jid_alt'>
   for (let pass = 0; pass < 3; pass++) {
     try {
       await sql.begin(async (tx) => {
-        const [other] = await tx<{ id: string }[]>`
+        const [mine] = await tx<{ id: string }[]>`
           SELECT id FROM app.message_webhook_events
-          WHERE webhook = ${e.webhook} AND chat_jid = ${e.chat_jid} AND status = 'pending'
+          WHERE id = ${e.id} AND lease_owner = ${owner} AND status = 'delivering'
           FOR UPDATE
         `
+        // Our lease lapsed and another worker has the row: write nothing.
+        if (!mine) return
+        const [other] = await tx<Folded[]>`
+          SELECT id, message_count, first_message_at, last_message_at, chat_jid_alt
+          FROM app.message_webhook_events
+          WHERE webhook = ${e.webhook} AND chat_jid = ${e.chat_jid} AND status = 'pending'
+            AND id <> ${e.id}
+          FOR UPDATE
+        `
+        let folded: Folded | undefined
         if (other) {
-          const [mine] = await tx<Pick<AppMessageWebhookEvent, 'message_count' | 'first_message_at' | 'last_message_at' | 'chat_jid_alt'>[]>`
+          ;[folded] = await tx<Folded[]>`
             UPDATE app.message_webhook_events SET
-              status = 'dropped', last_error = ${`merged into ${other.id}`},
-              last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
-              lease_until = NULL, lease_owner = NULL
-            WHERE id = ${e.id} AND lease_owner = ${owner} AND status = 'delivering'
-            RETURNING message_count, first_message_at, last_message_at, chat_jid_alt
+              status = 'dropped', last_error = ${`merged into ${e.id}`}
+            WHERE id = ${other.id} AND status = 'pending'
+            RETURNING id, message_count, first_message_at, last_message_at, chat_jid_alt
           `
-          if (!mine) return
-          await tx`
-            UPDATE app.message_webhook_events SET
-              message_count = message_count + ${mine.message_count},
-              first_message_at = least(first_message_at, ${mine.first_message_at}::timestamptz),
-              last_message_at = greatest(last_message_at, ${mine.last_message_at}::timestamptz),
-              chat_jid_alt = coalesce(chat_jid_alt, ${mine.chat_jid_alt ?? null}::text)
-            WHERE id = ${other.id}
-          `
-          return
         }
         await tx`
           UPDATE app.message_webhook_events SET
             status = 'pending',
             due_at = now() + ${interval(delayMs)}::interval,
-            attempts = CASE WHEN ${opts.refund === true}::boolean THEN greatest(attempts - 1, 0) ELSE attempts END,
+            message_count = message_count + ${folded?.message_count ?? 0}::integer,
+            first_message_at = least(first_message_at, ${folded?.first_message_at ?? null}::timestamptz),
+            last_message_at = greatest(last_message_at, ${folded?.last_message_at ?? null}::timestamptz),
+            chat_jid_alt = coalesce(chat_jid_alt, ${folded?.chat_jid_alt ?? null}::text),
             last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
             last_error = coalesce(${lastError}::text, last_error),
             lease_until = NULL, lease_owner = NULL
@@ -476,7 +499,11 @@ async function backToPending(
       return
     }
     catch (error) {
-      if (!isUniqueViolation(error) || pass === 2) throw error
+      // 23505: an enqueue started a pending row after our read — fold it next
+      // pass. 40P01: a claim reclaiming both rows locked them in the other
+      // order; ours was the one rolled back, so simply try again.
+      const deadlock = (error as { code?: unknown })?.code === '40P01'
+      if ((!isUniqueViolation(error) && !deadlock) || pass === 2) throw error
     }
   }
 }
@@ -486,9 +513,10 @@ async function recordAttempt(
   outcome: { statusCode?: number, error?: string, durationMs: number },
 ): Promise<void> {
   const sql = await appDb()
+  // Also what the claim counts for the per-webhook rate cap.
   await sql`
-    INSERT INTO app.message_webhook_attempts (event, attempt, status_code, error, duration_ms)
-    VALUES (${e.id}, ${e.attempts}, ${outcome.statusCode ?? null},
+    INSERT INTO app.message_webhook_attempts (event, webhook, attempt, status_code, error, duration_ms)
+    VALUES (${e.id}, ${e.webhook}, ${e.attempts}, ${outcome.statusCode ?? null},
             ${outcome.error === undefined ? null : clip(outcome.error)}, ${Math.round(outcome.durationMs)})
   `.catch((error) => {
     // History only; the row's own status is what matters.
@@ -524,8 +552,13 @@ type PostOutcome =
 /**
  * One POST, dialled at the address the guard approved just now — the same
  * pinning as send-image.ts' `getPinned`, so nothing can rebind between check
- * and dial. Redirects are not followed. The answer's body is read (so the
- * connection can finish) and discarded, up to `MAX_RESPONSE_BYTES`.
+ * and dial. Redirects are not followed.
+ *
+ * The status line is the answer: the outcome resolves as soon as the response
+ * headers arrive, so a 2xx whose body trickles is a delivery, not a timeout.
+ * The body is then drained in the background (so the exchange can finish),
+ * discarded, cut at `MAX_RESPONSE_BYTES` or by the deadline's abort, and the
+ * socket destroyed; anything going wrong after that is ignored.
  */
 async function postPinned(rawUrl: string, headers: Record<string, string>, body: string): Promise<PostOutcome> {
   let address: string
@@ -560,21 +593,22 @@ async function postPinned(rawUrl: string, headers: Record<string, string>, body:
       signal,
       agent: false,
     }, (response: IncomingMessage) => {
-      const status = response.statusCode ?? 0
+      resolve({ kind: 'answered', status: response.statusCode ?? 0 })
+      // Background drain. The deadline's signal still bounds it: on abort the
+      // request and response emit errors, both listened to below, and the
+      // settled promise ignores the `failed` the request's handler calls.
       let seen = 0
-      const done = () => {
-        response.destroy()
-        resolve({ kind: 'answered', status })
-      }
+      const drop = () => response.destroy()
       response.on('data', (chunk: Buffer) => {
         seen += chunk.length
-        if (seen > MAX_RESPONSE_BYTES) done()
+        if (seen > MAX_RESPONSE_BYTES) drop()
       })
-      response.on('end', done)
-      // The status line is what counts; a body cut off after it changes nothing.
-      response.on('error', done)
-      response.on('aborted', done)
+      response.on('end', drop)
+      response.on('error', () => {})
+      response.on('aborted', () => {})
     })
+    // Before the answer: the failure. After it: a no-op (a promise settles
+    // once), but the listener stays so a late socket error is never unhandled.
     req.on('error', failed)
     req.end(body)
   }).catch((error: Error) => ({
@@ -606,17 +640,7 @@ async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<v
     return
   }
 
-  // Per-webhook cap, so a busy account can't flood its receiver. Postponed,
-  // not spent: the wait is ours, not the receiver's failure.
-  const [rate] = await sql<{ n: number }[]>`
-    SELECT count(*)::int AS n FROM app.message_webhook_events
-    WHERE webhook = ${webhook.token_id} AND delivered_at > now() - interval '60 seconds'
-  `
-  if ((rate?.n ?? 0) >= WEBHOOK_RATE_PER_MINUTE) {
-    await backToPending(owner, e, RATE_RETRY_MS, { refund: true })
-    return
-  }
-
+  // The per-webhook rate cap was spent at claim time (runMessageWebhookWorker).
   let refusal: string | undefined
   try {
     refusal = await refusalFor(webhook, e)
@@ -707,29 +731,71 @@ async function retryOrFail(
 /**
  * One pass: claim up to `limit` due rows — pending ones, and delivering ones
  * whose lease lapsed (a worker that died mid-delivery) — and deliver them.
- * The claim is one statement with `SKIP LOCKED`, so replicas never claim one
- * row together. Returns rows claimed.
+ * Returns rows claimed.
+ *
+ * **The per-webhook rate cap is spent here**, so a busy account can't flood its
+ * receiver: a webhook gets at most `WEBHOOK_RATE_PER_MINUTE` minus its POSTs in
+ * the last minute (`message_webhook_attempts`) minus its rows in flight (live
+ * lease — claimed, not yet recorded). Rows beyond that stay `pending` for a
+ * later pass; waiting is ours, not the receiver's failure, so it costs no
+ * attempt. Checking per delivery instead let concurrent deliveries — in one
+ * process or across replicas — read the same count and all go.
+ *
+ * Claims are serialized by a transaction-scoped advisory lock, every replica
+ * on one key: each claimer reads the counts in a fresh snapshot taken after the
+ * previous claim committed. The window query takes no row locks (they can't
+ * mix with window functions, and the lock already excludes other claimers);
+ * the outer UPDATE re-checks the due/lapsed condition, so a row finished or
+ * re-queued meanwhile by a delivery is re-evaluated (EvalPlanQual) and left
+ * alone. A row reclaimed after crashes keeps counting attempts, and
+ * deliverEvent fails it past `MAX_DELIVERY_ATTEMPTS`, so a lapsed lease can't
+ * loop for ever.
  */
 export async function runMessageWebhookWorker(owner: string, limit = CLAIM_LIMIT): Promise<number> {
   const sql = await appDb()
-  const claimed = await sql<AppMessageWebhookEvent[]>`
-    UPDATE app.message_webhook_events e SET
-      status = 'delivering',
-      lease_until = now() + ${interval(LEASE_MS)}::interval,
-      lease_owner = ${owner},
-      claimed_at = now(),
-      attempts = e.attempts + 1
-    FROM (
-      SELECT id FROM app.message_webhook_events
-      WHERE (status = 'pending' AND due_at <= now())
-         OR (status = 'delivering' AND lease_until < now())
-      ORDER BY due_at
-      LIMIT ${limit}
-      FOR UPDATE SKIP LOCKED
-    ) c
-    WHERE e.id = c.id
-    RETURNING e.*
-  `
+  const claimed = await sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(${CLAIM_LOCK}::bigint)`
+    return await tx<AppMessageWebhookEvent[]>`
+      WITH candidates AS (
+        SELECT id, webhook, due_at FROM app.message_webhook_events
+        WHERE (status = 'pending' AND due_at <= now())
+           OR (status = 'delivering' AND lease_until < now())
+      ),
+      budget AS (
+        SELECT w.webhook,
+               ${WEBHOOK_RATE_PER_MINUTE}::integer
+               - (SELECT count(*) FROM app.message_webhook_attempts a
+                  WHERE a.webhook = w.webhook AND a.at > now() - interval '60 seconds')
+               - (SELECT count(*) FROM app.message_webhook_events d
+                  WHERE d.webhook = w.webhook AND d.status = 'delivering' AND d.lease_until >= now())
+               AS remaining
+        FROM (SELECT DISTINCT webhook FROM candidates) w
+      ),
+      ranked AS (
+        SELECT c.id, c.webhook, c.due_at,
+               row_number() OVER (PARTITION BY c.webhook ORDER BY c.due_at, c.id) AS n
+        FROM candidates c
+      ),
+      picked AS (
+        SELECT r.id FROM ranked r
+        JOIN budget b ON b.webhook = r.webhook
+        WHERE r.n <= b.remaining
+        ORDER BY r.due_at
+        LIMIT ${limit}
+      )
+      UPDATE app.message_webhook_events e SET
+        status = 'delivering',
+        lease_until = now() + ${interval(LEASE_MS)}::interval,
+        lease_owner = ${owner},
+        claimed_at = now(),
+        attempts = e.attempts + 1
+      FROM picked p
+      WHERE e.id = p.id
+        AND ((e.status = 'pending' AND e.due_at <= now())
+          OR (e.status = 'delivering' AND e.lease_until < now()))
+      RETURNING e.*
+    `
+  })
   if (claimed.length === 0) return 0
 
   await forEachBounded(claimed, {

@@ -81,7 +81,16 @@ export default defineEventHandler(async (event) => {
     return { ok: true }
   }
   if (messages) {
-    await enqueueMessageHints(messages.instance, messages.hints)
+    // Bounded: Evolution delivers its events one after another, so a stuck app
+    // DB holding this call open would stall every later event, connection
+    // updates included. Past the deadline the hint is lost — Evolution would
+    // not retry a 200 anyway — and a late enqueue landing after it is harmless.
+    try {
+      await withDeadline(enqueueMessageHints(messages.instance, messages.hints), ENQUEUE_DEADLINE_MS, 'queue message hints')
+    }
+    catch (error) {
+      console.error('[webhook] message hints dropped:', error instanceof Error ? error.message : 'unknown error')
+    }
     return { ok: true }
   }
 
