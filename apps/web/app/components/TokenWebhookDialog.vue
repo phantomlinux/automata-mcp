@@ -1,0 +1,409 @@
+<script setup lang="ts">
+/**
+ * A token's outbound message webhook (#381, docs/webhooks.md): where "new
+ * messages in chat X" hints go, and the last deliveries.
+ *
+ * Fetched when opened, like ToolCallsDialog. A manager edits; the token's
+ * holder sees the same answer read-only — the GET carries nothing secret (the
+ * header's value never leaves the server, the signing secret is shown once).
+ * Presentation only: the server refuses every write by a non-manager itself.
+ */
+const props = defineProps<{
+  open: boolean
+  tokenId?: string
+  label?: string
+  canManage?: boolean
+}>()
+
+const emit = defineEmits<{ 'update:open': [value: boolean] }>()
+
+interface WebhookView {
+  url: string
+  authHeaderName?: string
+  authHeaderSet: boolean
+  chatAllowlist: string[] | null
+  enabled: boolean
+  created?: string
+  updated?: string
+}
+
+interface DeliveryView {
+  id: string
+  status: 'pending' | 'delivering' | 'delivered' | 'failed' | 'dropped'
+  attempts: number
+  message_count: number
+  chat_jid: string
+  last_status?: number
+  last_error?: string
+  delivered_at?: string
+  created?: string
+}
+
+const webhook = ref<WebhookView | null>(null)
+const recent = ref<DeliveryView[]>([])
+const loading = ref(false)
+const failed = ref(false)
+/** Shown once: only in the answer that minted it. */
+const signingSecret = ref<string | null>(null)
+
+const url = ref('')
+const headerName = ref('Authorization')
+const headerValue = ref('')
+const removeHeader = ref(false)
+const allowlistText = ref('')
+const enabled = ref(true)
+
+const { busy: saving, run: runSave } = useApiAction()
+const { busy: deleting, run: runDelete } = useApiAction()
+
+/** Bumped on every fresh open, so an answer for a previous token cannot land. */
+let generation = 0
+
+function fillForm(w: WebhookView | null) {
+  url.value = w?.url ?? ''
+  headerName.value = w?.authHeaderName ?? 'Authorization'
+  headerValue.value = ''
+  removeHeader.value = false
+  allowlistText.value = (w?.chatAllowlist ?? []).join('\n')
+  enabled.value = w?.enabled ?? true
+}
+
+async function load() {
+  if (!props.tokenId) return
+  const mine = generation
+  loading.value = true
+  failed.value = false
+  try {
+    const result = await $fetch<{ webhook: WebhookView | null, recent: DeliveryView[] }>(
+      `/api/tokens/${props.tokenId}/webhook`,
+    )
+    if (mine !== generation) return
+    webhook.value = result.webhook
+    recent.value = result.recent
+    fillForm(result.webhook)
+  }
+  catch {
+    if (mine === generation) failed.value = true
+  }
+  finally {
+    if (mine === generation) loading.value = false
+  }
+}
+
+watch(() => [props.open, props.tokenId] as const, ([open]) => {
+  generation++
+  webhook.value = null
+  recent.value = []
+  signingSecret.value = null
+  failed.value = false
+  fillForm(null)
+  if (open) load()
+}, { immediate: true })
+
+/** One chat id per line; none = every chat the token reaches (`null`). */
+function allowlistToSubmit(): string[] | null {
+  const lines = allowlistText.value.split('\n').map(line => line.trim()).filter(Boolean)
+  return lines.length ? lines : null
+}
+
+/**
+ * The header as the PUT reads it: `null` removes it, absent keeps the stored
+ * one, a value replaces it. An empty value keeps what is stored — name and
+ * value together, since the server never shows the value back.
+ */
+function headerToSubmit(): { name: string, value: string } | null | undefined {
+  if (removeHeader.value) return null
+  if (headerValue.value) return { name: headerName.value.trim(), value: headerValue.value }
+  return undefined
+}
+
+async function save(rotateSecret = false) {
+  if (!props.tokenId) return
+  const tokenId = props.tokenId
+  const result = await runSave(
+    () => $fetch<{ webhook: WebhookView, signingSecret?: string }>(`/api/tokens/${tokenId}/webhook`, {
+      method: 'PUT',
+      body: rotateSecret
+        // Rotation changes the secret only; the stored settings stay.
+        ? { url: webhook.value?.url ?? url.value, rotateSecret: true }
+        : {
+            url: url.value,
+            authHeader: headerToSubmit(),
+            chatAllowlist: allowlistToSubmit(),
+            enabled: enabled.value,
+          },
+    }),
+    {
+      success: rotateSecret ? 'New signing secret issued' : 'Webhook saved',
+      failure: rotateSecret ? 'Could not issue a new signing secret' : 'Could not save the webhook',
+    },
+  )
+  if (!result) return
+  webhook.value = result.webhook
+  if (result.signingSecret) signingSecret.value = result.signingSecret
+  fillForm(result.webhook)
+}
+
+async function remove() {
+  if (!props.tokenId) return
+  const tokenId = props.tokenId
+  const ok = await runDelete(
+    () => $fetch<{ ok: boolean }>(`/api/tokens/${tokenId}/webhook`, { method: 'DELETE' }),
+    { success: 'Webhook removed', failure: 'Could not remove the webhook' },
+  )
+  if (ok === undefined) return
+  webhook.value = null
+  recent.value = []
+  signingSecret.value = null
+  fillForm(null)
+}
+
+function statusVariant(status: DeliveryView['status']) {
+  switch (status) {
+    case 'delivered': return 'default' as const
+    case 'failed': return 'destructive' as const
+    case 'dropped': return 'outline' as const
+    default: return 'secondary' as const
+  }
+}
+
+function close() {
+  emit('update:open', false)
+}
+</script>
+
+<template>
+  <Dialog :open="open" @update:open="value => $emit('update:open', value)">
+    <DialogContent class="flex max-h-[90vh] flex-col overflow-hidden sm:max-w-2xl md:max-w-4xl">
+      <DialogHeader class="shrink-0">
+        <DialogTitle>Webhook for “{{ label }}”</DialogTitle>
+        <DialogDescription>
+          When new messages arrive in a chat this token can read, Automata POSTs
+          a short notice to this address — which chat, how many, since when. It
+          carries no message content: whatever it wakes reads the messages with
+          this token.
+        </DialogDescription>
+      </DialogHeader>
+
+      <div class="min-h-0 flex-1 space-y-6 overflow-y-auto">
+        <p v-if="failed" class="text-sm text-destructive">
+          Could not load the webhook. Try again in a moment.
+        </p>
+        <p v-else-if="loading && !webhook" class="text-sm text-muted-foreground">
+          Loading…
+        </p>
+
+        <template v-else>
+          <!-- Shown once, from the answer that minted it. -->
+          <div v-if="signingSecret" class="space-y-2 rounded-md border p-4">
+            <p class="text-sm font-medium">
+              Signing secret
+            </p>
+            <CopyableSnippet :value="signingSecret" aria-label="Copy signing secret" wrap />
+            <p class="text-xs text-muted-foreground">
+              Shown only now. Your receiver uses it to check the
+              <code>webhook-signature</code> header; if you lose it, issue a new one.
+            </p>
+          </div>
+
+          <!-- Managers edit. -->
+          <div v-if="canManage" class="space-y-4">
+            <div class="space-y-2">
+              <Label for="webhook-url">Webhook URL</Label>
+              <Input id="webhook-url" v-model="url" placeholder="https://example.com/hooks/whatsapp" />
+            </div>
+
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div class="space-y-2">
+                <Label for="webhook-header-name">Auth header name</Label>
+                <Input id="webhook-header-name" v-model="headerName" :disabled="removeHeader" />
+              </div>
+              <div class="space-y-2">
+                <Label for="webhook-header-value">Auth header value</Label>
+                <Input
+                  id="webhook-header-value"
+                  v-model="headerValue"
+                  type="password"
+                  autocomplete="off"
+                  :disabled="removeHeader"
+                  :placeholder="webhook?.authHeaderSet ? 'unchanged' : 'Bearer …'"
+                />
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-xs text-muted-foreground">
+                Optional. Leave the value empty to keep the stored header; to
+                rename it, enter the value again.
+              </p>
+              <Button
+                v-if="webhook?.authHeaderSet"
+                variant="ghost"
+                size="sm"
+                @click="removeHeader = !removeHeader"
+              >
+                {{ removeHeader ? 'Keep header' : 'Remove header' }}
+              </Button>
+            </div>
+
+            <div class="space-y-2">
+              <Label for="webhook-chats">Chats</Label>
+              <textarea
+                id="webhook-chats"
+                v-model="allowlistText"
+                rows="3"
+                spellcheck="false"
+                placeholder="5511999999999@s.whatsapp.net"
+                class="w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 font-mono text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+              />
+              <p class="text-xs text-muted-foreground">
+                One full chat id per line. Empty = every chat the token can read.
+                This only narrows the token's scope, never widens it.
+              </p>
+            </div>
+
+            <div class="flex items-start gap-2">
+              <Checkbox
+                id="webhook-enabled"
+                :model-value="enabled"
+                @update:model-value="value => enabled = value === true"
+              />
+              <Label for="webhook-enabled" class="font-normal">
+                Enabled
+              </Label>
+            </div>
+          </div>
+
+          <!-- The holder: what is set up, nothing to change. -->
+          <div v-else class="space-y-2 text-sm">
+            <p v-if="!webhook" class="text-muted-foreground">
+              No webhook is set up for this token. Whoever manages this connection
+              can add one.
+            </p>
+            <template v-else>
+              <div class="flex flex-wrap items-center gap-2">
+                <Badge :variant="webhook.enabled ? 'default' : 'outline'">
+                  {{ webhook.enabled ? 'Enabled' : 'Off' }}
+                </Badge>
+                <span class="break-all font-mono text-xs">{{ webhook.url }}</span>
+              </div>
+              <p class="text-muted-foreground">
+                Auth header: {{ webhook.authHeaderSet ? webhook.authHeaderName : 'none' }}
+              </p>
+              <p class="text-muted-foreground">
+                Chats:
+                {{ webhook.chatAllowlist ? webhook.chatAllowlist.join(', ') : 'every chat the token can read' }}
+              </p>
+            </template>
+          </div>
+
+          <div v-if="webhook" class="space-y-2">
+            <h3 class="text-sm font-medium">
+              Recent deliveries
+            </h3>
+            <p v-if="!recent.length" class="text-sm text-muted-foreground">
+              Nothing sent yet. Deliveries are kept for 7 days.
+            </p>
+            <Table v-else>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Created</TableHead>
+                  <TableHead>Chat</TableHead>
+                  <TableHead class="text-right">
+                    Messages
+                  </TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead class="text-right">
+                    Attempts
+                  </TableHead>
+                  <TableHead>Last answer</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="event in recent" :key="event.id">
+                  <TableCell class="align-top whitespace-nowrap text-muted-foreground">
+                    {{ event.created ? formatDateTime(event.created) : '—' }}
+                  </TableCell>
+                  <TableCell class="max-w-48 align-top font-mono text-xs break-all">
+                    {{ event.chat_jid }}
+                  </TableCell>
+                  <TableCell class="text-right align-top tabular-nums">
+                    {{ event.message_count }}
+                  </TableCell>
+                  <TableCell class="align-top">
+                    <Badge :variant="statusVariant(event.status)">
+                      {{ event.status }}
+                    </Badge>
+                  </TableCell>
+                  <TableCell class="text-right align-top tabular-nums">
+                    {{ event.attempts }}
+                  </TableCell>
+                  <TableCell class="max-w-64 align-top text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">
+                    <span v-if="event.last_status">{{ event.last_status }}</span>
+                    <span v-if="event.last_status && event.last_error"> · </span>
+                    <span v-if="event.last_error">{{ event.last_error }}</span>
+                    <span v-if="!event.last_status && !event.last_error">—</span>
+                  </TableCell>
+                </TableRow>
+              </TableBody>
+            </Table>
+          </div>
+        </template>
+      </div>
+
+      <DialogFooter class="shrink-0 flex-wrap gap-2">
+        <template v-if="canManage && webhook">
+          <AlertDialog>
+            <AlertDialogTrigger as-child>
+              <Button variant="ghost" :disabled="deleting || saving">
+                Delete webhook
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete this webhook?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Nothing more is sent, and its delivery history goes with it.
+                  The token itself keeps working.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction @click="remove">
+                  Delete
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+          <AlertDialog>
+            <AlertDialogTrigger as-child>
+              <Button variant="ghost" :disabled="saving">
+                Rotate signing secret
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Issue a new signing secret?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Deliveries are signed with the new secret at once; a receiver
+                  still checking the old one will reject them until it is updated.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction @click="save(true)">
+                  Issue a new secret
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </template>
+        <Button variant="ghost" @click="close">
+          Close
+        </Button>
+        <Button v-if="canManage && !failed" :disabled="saving || loading" @click="save()">
+          {{ saving ? 'Saving…' : webhook ? 'Save' : 'Create webhook' }}
+        </Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
+</template>

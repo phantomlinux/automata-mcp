@@ -1,0 +1,301 @@
+# Message webhooks
+
+A WhatsApp connector token can have a **webhook**: when new messages arrive in a
+chat the token can read, Automata POSTs a short notice to an address you choose.
+The notice says *which chat*, *how many* and *since when* — never what anyone
+wrote. Whatever it wakes (an agent, a workflow) reads the messages itself,
+through `read-messages`, with the same token.
+
+WhatsApp only for now. No setting turns the feature on for a deployment; it needs
+the per-connection Evolution webhook (`NUXT_WEBHOOK_URL`, see
+[Connection alerts](alerts.md)), since that is how new messages reach Automata in
+the first place.
+
+## Why a hint, and why per token
+
+**A hint, not content.** The body is fixed text and ids. Nothing a stranger can
+type into a chat reaches the receiver's prompt through it, and nothing readable
+leaves Automata on a channel the token's scope doesn't govern: reading still
+goes through `read-messages`, which applies the token's chat scope like any other
+call.
+
+**Per token, not per connection.** Everything that decides what an agent may
+read — chat scope, tool scope, expiry, revocation, whether its holder still
+reaches the connection — lives on the token, and the woken agent reads with that
+token. So the webhook belongs to it too, and **every delivery re-checks the
+token** exactly as an MCP request would. Revoke the token, let it expire,
+unassign its holder, remove them from the organization, take `read-messages` out
+of its scope or the chat out of its chat list, or let the organization fall over
+its plan limits so this token stops answering — and the next notice is
+**dropped**, not sent. There is no second list of "which chats" to forget about.
+
+## Setting it up
+
+### In the app
+
+On the connection's page, each live token (not revoked, not awaiting approval)
+has **Webhook** in its row:
+
+- **Webhook URL** — where to POST. `http` or `https`, a public address (see
+  "Where it may point"), no credentials in the URL.
+- **Auth header name / value** — optional, sent on every delivery. Name defaults
+  to `Authorization`; value e.g. `Bearer <key>`. The value is never shown again:
+  the field says *unchanged* when one is stored, and leaving it empty keeps it.
+  **Remove header** clears it. To rename the header, enter the value again.
+- **Chats** — one full chat id per line (`5511999999999@s.whatsapp.net`,
+  `120363…@g.us`, `…@lid`). Empty = every chat the token can read. The list only
+  **narrows** the token's scope; a chat outside the token's scope is never
+  notified, listed or not. Either addressing form of a LID-merged chat matches.
+- **Enabled** — off keeps the settings and sends nothing.
+- **Rotate signing secret** — issues a new one; see below.
+- **Delete webhook** — removes it and its delivery history. The token keeps
+  working.
+
+Creating the webhook (and every rotation) shows the **signing secret** once.
+Copy it then; it can't be read back, only replaced.
+
+Only someone who **manages** the connection (an admin, or the member who created
+it) can create or change a webhook — where a token's notices go is a decision
+about what it reaches, like its scope. The token's holder sees the settings and
+recent deliveries read-only.
+
+### Over the API
+
+The same routes the dialog uses, with a signed-in session cookie
+(`automata_session`). `<token id>` is the id in `GET /api/instances/<id>/tokens`.
+
+```bash
+# Create or change. Fields left out keep their stored value
+# (authHeader: null removes the header; chatAllowlist: null = every chat).
+curl -X PUT https://automata.example.com/api/tokens/<token id>/webhook \
+  -H 'Cookie: automata_session=<session cookie>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "url": "https://receiver.example.com/hooks/whatsapp",
+    "authHeader": { "name": "Authorization", "value": "Bearer <key>" },
+    "chatAllowlist": ["5511999999999@s.whatsapp.net"],
+    "enabled": true
+  }'
+# → { "webhook": { … }, "signingSecret": "whsec_…" }   (secret on create only)
+
+# New signing secret (everything else unchanged).
+curl -X PUT https://automata.example.com/api/tokens/<token id>/webhook \
+  -H 'Cookie: automata_session=<session cookie>' \
+  -H 'Content-Type: application/json' \
+  -d '{ "url": "https://receiver.example.com/hooks/whatsapp", "rotateSecret": true }'
+
+# Settings + the 50 newest deliveries.
+curl https://automata.example.com/api/tokens/<token id>/webhook \
+  -H 'Cookie: automata_session=<session cookie>'
+
+# Remove.
+curl -X DELETE https://automata.example.com/api/tokens/<token id>/webhook \
+  -H 'Cookie: automata_session=<session cookie>'
+```
+
+Refusals: 403 for someone who doesn't manage the connection, 404 for a token
+they can't see, 422 for a revoked token, a pending request, a non-WhatsApp
+connection, a refused address, a bad header name (`Content-Type`, `Host`,
+`webhook-*`, `User-Agent` and hop-by-hop headers are ours) or a malformed chat id.
+
+## What arrives
+
+```http
+POST /hooks/whatsapp HTTP/1.1
+Content-Type: application/json
+User-Agent: Automata-Webhook/1.0
+Authorization: Bearer <key>
+webhook-id: 6f1c2f0e-1d7a-4d8e-9a0b-6b3a5d1c9e42
+webhook-timestamp: 1765280000
+webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+
+{
+  "type": "whatsapp.messages.new",
+  "eventId": "6f1c2f0e-1d7a-4d8e-9a0b-6b3a5d1c9e42",
+  "connectionId": "<connection id>",
+  "chatJid": "5511999999999@s.whatsapp.net",
+  "since": "2026-12-09T10:13:02.000Z",
+  "until": "2026-12-09T10:13:09.000Z",
+  "count": 3,
+  "timestamp": 1765280000,
+  "hint": "New WhatsApp messages arrived in this chat. Call read-messages with jid set to chatJid (and since, to read only the new ones) using the same connector token. This notification carries no message content."
+}
+```
+
+- `chatJid` is the literal chat id — pass it unchanged as `read-messages`' `jid`
+  (never strip `@lid`; see [WhatsApp connections](whatsapp.md)).
+- `since` / `until` = the oldest and newest message the notice covers;
+  `count` = how many. Read with `since` to get just the new ones.
+- `webhook-id` = `eventId`, the same on every retry of one notice.
+
+Any 2xx = delivered. The answer's body is ignored.
+
+### Verifying the signature
+
+Signatures follow [Standard Webhooks](https://www.standardwebhooks.com), so its
+libraries work as they are. By hand: HMAC-SHA256 over
+`` `${webhook-id}.${webhook-timestamp}.${body}` `` (the raw body bytes, before any
+JSON parsing), keyed with the **base64-decoded** part of the secret after
+`whsec_`, base64-encoded, compared with each `v1,` entry of `webhook-signature`.
+Refuse timestamps more than 5 minutes away from now (replays), and remember the
+`webhook-id`s you have handled — delivery is at-least-once.
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+const seen = new Set() // use something persistent in production
+
+export function verify(secret, headers, rawBody) {
+  const id = headers['webhook-id']
+  const timestamp = headers['webhook-timestamp']
+  const signatures = headers['webhook-signature'] ?? ''
+  if (!id || !/^\d+$/.test(timestamp ?? '')) return false
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false
+
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64')
+  const expected = createHmac('sha256', key).update(`${id}.${timestamp}.${rawBody}`).digest()
+  const valid = signatures.split(' ').some((entry) => {
+    if (!entry.startsWith('v1,')) return false
+    const given = Buffer.from(entry.slice(3), 'base64')
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  })
+  if (!valid) return false
+
+  if (seen.has(id)) return false // a retry of one already handled: answer 2xx, do nothing
+  seen.add(id)
+  return true
+}
+```
+
+The auth header and the signature are independent: the header is for receivers
+that only check a bearer key (most "webhook trigger" products), the signature
+proves the body came from this deployment and wasn't changed.
+
+## What is (not) notified
+
+From Evolution's `messages.upsert` only. Skipped:
+
+- **History import** (`messages.set`, at pairing) — a phone's past is not news.
+- **Your own messages** (`fromMe`) — including the agent's replies, which would
+  otherwise wake it again.
+- **Status updates, broadcast lists, channels** (`status@broadcast`,
+  `…@broadcast`, `…@newsletter`).
+- **Control records** — deletions, edits' bookkeeping, reactions, key
+  distribution (`protocolMessage`, `reactionMessage`,
+  `senderKeyDistributionMessage`) — what `read-messages` drops anyway.
+- **Messages stamped more than 24 hours ago** — replays, not news.
+
+## Pacing
+
+- **Coalescing.** Messages in one chat within **10 seconds** become one notice,
+  with `count` saying how many; a chat produces at most one notice per 10 s even
+  while the previous one is still being delivered.
+- **Cap.** At most **30 deliveries per minute per webhook**. Over it, a notice
+  waits (10 s at a time) — postponed, not failed, not counted as an attempt.
+- **Retries.** Up to **6 attempts** per notice, waits starting at **15 s** and
+  doubling (±20%), never more than **30 minutes**. Retried: no answer within
+  10 s, a connection failure, `408`, `425`, `429`, any `5xx`. Not retried —
+  **failed** at once: a redirect (`3xx`; redirects are never followed), any other
+  `4xx`, and an address the guard now refuses.
+
+## Where it may point
+
+The URL is a user-chosen address, so it goes through the same guard as a DSN or a
+bring-your-own Evolution server — **when saved, and again before every
+delivery**:
+
+- **Public addresses only.** Loopback, private ranges, link-local, CGNAT and the
+  like are refused. A single-tenant self-hosted deployment that wants to notify
+  something on its own network sets `NUXT_ALLOW_PRIVATE_TARGETS=true`
+  (deployment-wide; never per webhook).
+- **This deployment's own services are always refused** — its database,
+  Evolution, the bridge — whatever that setting says.
+- **Pinned.** The request is dialled at the exact address the guard just
+  approved (TLS still checked against the host name), so DNS can't change
+  between check and connect.
+- **No redirects.** A `3xx` fails the notice; each hop would need the guard again.
+
+## Running several replicas
+
+Every web replica runs the delivery worker. A notice is claimed with
+`FOR UPDATE SKIP LOCKED` under a 60-second lease, and every write that finishes
+it is fenced on that lease, so two replicas never deliver one notice at the same
+time and a replica that died mid-delivery is taken over when its lease lapses.
+That makes delivery **at-least-once**: a crash after the receiver answered but
+before the row was closed sends that notice again, with the same `webhook-id`.
+Deduplicate on it.
+
+## The Evolution side
+
+Automata's own per-connection Evolution webhook (the one alerts use) gains
+`MESSAGES_UPSERT` **only while some token on that connection has an enabled
+webhook** — otherwise every message the account receives would be posted to
+Automata for nothing. Saving or deleting a webhook re-registers at once; the
+hourly re-registration heals anything missed. `MESSAGES_SET` is never
+subscribed. The customer's URL is never given to Evolution: Evolution posts to
+Automata, Automata posts to the receiver.
+
+Evolution doesn't sign its deliveries, so **set `NUXT_WEBHOOK_SECRET`**.
+Without it, anyone who knows `/api/webhook/evolution` can make Automata queue
+notices for a connection — still only "look at this chat", still only for chats
+the token reaches, but a nuisance to the receiver.
+
+## Delivery log
+
+The **Webhook** dialog lists the 50 newest notices: when, which chat, how many
+messages, status (`pending`, `delivering`, `delivered`, `failed`, `dropped`),
+attempts, the last HTTP status and error. A `dropped` notice says why (token
+revoked, chat out of scope, webhook off, …).
+
+Operators can read the tables directly:
+
+```sql
+-- One token's recent notices.
+SELECT created, chat_jid, message_count, status, attempts, last_status, last_error, delivered_at
+FROM app.message_webhook_events
+WHERE webhook = '<token id>'
+ORDER BY created DESC
+LIMIT 50;
+
+-- Every attempt of one notice.
+SELECT attempt, at, status_code, error, duration_ms
+FROM app.message_webhook_attempts
+WHERE event = '<event id>'
+ORDER BY attempt;
+
+-- Failures across the deployment, last day.
+SELECT webhook, status, count(*)
+FROM app.message_webhook_events
+WHERE created > now() - interval '1 day' AND status IN ('failed', 'dropped')
+GROUP BY 1, 2;
+```
+
+Server log lines start with `[message-webhooks]` and name event, token and chat
+ids only — never the URL, a header value, the signing secret or message content.
+
+**Retention:** finished notices (and their attempts) are deleted after
+**7 days** by the daily `webhooks:prune` task.
+
+## Wake a Grok Bot webhook trigger
+
+Grok Bot can start an agent run when a URL is called. To have it look at
+WhatsApp whenever someone writes:
+
+1. In Grok Bot, create a **webhook trigger** for the agent and copy its URL and
+   key.
+2. Give the agent a connector token for the connection (see
+   [Using Automata](using-automata.md)), scoped to the chats it should watch —
+   **Chats** in the token's scope. `read-messages` must be among its actions.
+3. On that token's row, press **Webhook**:
+   - **Webhook URL** = the trigger's URL;
+   - **Auth header name** = `Authorization`, **value** = `Bearer <key>`;
+   - optionally **Chats**, to be woken for only some of the chats the token can
+     read.
+   Save. You can ignore the signing secret if Grok Bot only checks the bearer
+   key.
+4. In the agent's instructions, tell it what the notice means: *when triggered,
+   call `read-messages` with `jid` = the payload's `chatJid` and `since` = its
+   `since`, then act on what you read.*
+
+Replies the agent sends through `send-text-message` don't wake it again — the
+account's own messages are never notified.

@@ -20,7 +20,7 @@ Connection = row in `instances` with `kind`; connector token bound to exactly on
 
 App's own data (users, sessions, organizations, connections + credentials, tokens) in Postgres, `app` schema migrated at boot — `NUXT_DATABASE_URL`, required. Same Postgres Evolution writes into (`public`) and Telegram bridge uses (`telegram`); that Postgres is only compose service not behind profile. Evolution API + its Redis needed **only for WhatsApp connections** — behind `whatsapp` compose profile; `NUXT_EVOLUTION_*` vars optional.
 
-`README.md` = public landing page (logo, links, screenshots, features, quick start) — keep short. Operator's manual lives in `docs/`: `self-hosting.md` (root `docker-compose.yml` + `.env.selfhost.example`, published images), `deploy-railway.md`, `development.md` (local setup, networking tables, Linux firewall rule), `whatsapp.md`, `telegram.md`, `postgres.md`, `imap.md`, `alerts.md`, `two-factor.md`, `using-automata.md`, `releases.md`, `billing.md`; `docs/README.md` indexes them. Read before anything involving Docker or local stack; this file covers code. Two compose files: `docker-compose.dev.yml` = services only for dev; `docker-compose.yml` = full self-host stack, separate project name `automata`. Third self-host path: `docker/aio/` = all-in-one image, everything in one container — see "All-in-one image".
+`README.md` = public landing page (logo, links, screenshots, features, quick start) — keep short. Operator's manual lives in `docs/`: `self-hosting.md` (root `docker-compose.yml` + `.env.selfhost.example`, published images), `deploy-railway.md`, `development.md` (local setup, networking tables, Linux firewall rule), `whatsapp.md`, `telegram.md`, `postgres.md`, `imap.md`, `alerts.md`, `webhooks.md`, `two-factor.md`, `using-automata.md`, `releases.md`, `billing.md`; `docs/README.md` indexes them. Read before anything involving Docker or local stack; this file covers code. Two compose files: `docker-compose.dev.yml` = services only for dev; `docker-compose.yml` = full self-host stack, separate project name `automata`. Third self-host path: `docker/aio/` = all-in-one image, everything in one container — see "All-in-one image".
 
 **Status:** product loop works end to end for all four kinds — sign up (creates organization), invite colleagues, create connection, pair by QR (importing number's WhatsApp history as it connects), link Telegram by QR, or paste DSN, per-connection dashboard, assign connections to members, connector token provisioning with per-chat, per-folder or per-table scoping. Twenty-six MCP tools, gated by kind:
 
@@ -29,7 +29,7 @@ App's own data (users, sessions, organizations, connections + credentials, token
 - `postgres` (the `sql/` group): `get-database-info`, `list-tables`, `describe-table`, `run-query`, `run-statement` (write)
 - `imap`: `get-mailbox-status`, `list-mail-folders`, `list-emails`, `search-emails`, `read-email`, `get-email-attachment`, `create-email-draft` (write)
 
-WhatsApp or Telegram connection that drops emails everyone who can reach it, emails again on recovery — see "Disconnect alerts".
+WhatsApp or Telegram connection that drops emails everyone who can reach it, emails again on recovery — see "Disconnect alerts". WhatsApp connector token may carry an outbound webhook posting "new messages in chat X" hints — see "Outbound message webhooks".
 
 Organization may hold **several** connections of any kind. Each = row in `instances`, owned by organization not person; each MCP token bound to exactly one, issued to exactly one member. See "Organizations and roles".
 
@@ -109,7 +109,8 @@ apps/web/                    Nuxt 4 app. srcDir = app/. Own Dockerfile (context 
                              webauthn, entitlements, hosted-events, cloud, mcp-scope, send-ack,
                              signup-policy, login-throttle, lookup-cache, deadline,
                              body-limit, search-terms, html-text, pg-socket, shared-cache,
-                             request-abort, media, whatsapp-media, telegram-media, …
+                             request-abort, media, whatsapp-media, telegram-media,
+                             message-webhooks, message-webhook-core, …
   server/emails/             account-email templates (layout.ts + account.ts). Not auto-imported;
                              no Nuxt imports, so test/emails.test.mjs loads them into plain Node
   public/email/              automata-email-logo.png, the emails' header image
@@ -601,6 +602,18 @@ Sweep in-process, so **multiple replicas mail multiple times**. `nitro.scheduled
 - **Changed-address notice masks the new address** (`maskEmail`): goes to the *old* mailbox, which may no longer be the owner's.
 - **From stays `NUXT_MAIL_FROM_NAME`, never the inviter's name** — anyone who signs up can invite any address; a stranger-chosen name in From on our domain is a phishing kit.
 - Copy change = `UPDATE_SNAPSHOTS=1 pnpm test:emails`, review the `.html` snapshot diff (opens as a page).
+
+## Outbound message webhooks
+
+`message-webhook-core.ts` (no imports but `node:crypto`, `pnpm test:webhooks`) = hint extraction, Standard-Webhooks signing, back-off, allowlist, header-name check; `message-webhooks.ts` = config CRUD, enqueue, leased worker (`plugins/message-webhooks.ts`), prune (`webhooks:prune`, 7 days); routes `api/tokens/[id]/webhook.{get,put,delete}.ts`; UI `TokenWebhookDialog.vue` from `McpTokens.vue`. Tables `app.message_webhooks` (one per token), `app.message_webhook_events` (outbox + log), `app.message_webhook_attempts` (migration `0034`). `docs/webhooks.md` = user/operator side, `docs/plans/message-webhooks.md` = design. WhatsApp only. Rules easy to undo:
+
+- **Hint only.** Body = `buildHintBody`'s explicit fields + fixed `HINT_TEXT` — chat id, counts, times, ids. Never content, `pushName`, message ids, never a spread; nothing a chat member types reaches the receiver's prompt. Evolution's payload read only for which chat and when (unsigned = hint).
+- **Per token, not per connection.** Scope, expiry, revocation, holder's reach all live on the token; a second "which chats" list on the connection would drift. Allowlist only **narrows** (literal `remoteJid` or `remoteJidAlt`); scope re-checked on the literal chat, as `read-messages` matches.
+- **Every delivery re-authorizes** through `authorizeToken` (`mcp-auth.ts`) — same `authorizeTokenFacts` as `resolveMcpAuth`, never a copy — plus `mcpLimitRefusal`, `read-messages` in tool scope, `isChatAllowed`, allowlist. Refusal = `dropped`, nothing sent. Read failure = retry, never drop (outage ≠ revocation). **No `last_used_at` write** on delivery — that column means an MCP call.
+- **`MESSAGES_UPSERT` registered only while an enabled webhook on a live token exists** (`instanceHasMessageWebhook` in `registerConnectionWebhook`; save/delete re-register, hourly heals; read failure = connection events only). **Never `MESSAGES_SET`** — history import isn't news; `extractMessageHints` refuses it too. Customer URL never handed to Evolution.
+- **Claim = `FOR UPDATE SKIP LOCKED` + lease; every finishing write fenced on `lease_owner` + `status = 'delivering'`** (`finish`, `backToPending`), so a lapsed worker writes nothing. At-least-once; receivers dedupe on `webhook-id`. Re-queue folds into a newer `pending` row for the chat (partial unique index) rather than violating it. Rate-cap postpone refunds the attempt.
+- **Guard at save and at every delivery** (`assertPublicUrl`), dialled pinned to the approved address (SNI = host), no redirects (3xx = failed), one 10 s deadline, response body discarded ≤ 64 KiB. Guard refusal at delivery = failed, not retried. No credentials in URL.
+- Signing secret + auth header value = plain columns like other `instances` secrets; `toPublicWebhook` never projects either; secret returned only by the PUT that minted it. Logs name event/token/chat ids only.
 
 ## Unpaired WhatsApp connections are reaped
 

@@ -187,6 +187,8 @@ const howTo = ref<TokenRow | null>(null)
 const clientsOf = ref<TokenRow | null>(null)
 /** Whose tool-call history is open. See ToolCallsDialog. */
 const callsOf = ref<TokenRow | null>(null)
+/** Whose message webhook is open. WhatsApp only; see TokenWebhookDialog. */
+const webhookOf = ref<TokenRow | null>(null)
 
 /** The line under a token's name: its clients by name, newest session first. */
 function clientSummary(token: TokenRow) {
@@ -578,6 +580,17 @@ function statusOf(token: TokenRow) {
                   >
                     How to
                   </Button>
+                  <!-- Outbound message hints (docs/webhooks.md). The row is
+                       already live here (not revoked, not a pending request).
+                       Managers edit; the holder sees it read-only. -->
+                  <Button
+                    v-if="kind === 'whatsapp'"
+                    variant="ghost"
+                    size="sm"
+                    @click="webhookOf = token"
+                  >
+                    Webhook
+                  </Button>
                   <!-- Scope is manager-only. A token holder may replace the secret, never
                        widen what it reaches. -->
                   <Button
@@ -823,6 +836,15 @@ function statusOf(token: TokenRow) {
       :token-id="callsOf?.id"
       :label="callsOf?.label"
       @update:open="value => { if (!value) callsOf = null }"
+    />
+
+    <TokenWebhookDialog
+      v-if="kind === 'whatsapp'"
+      :open="Boolean(webhookOf)"
+      :token-id="webhookOf?.id"
+      :label="webhookOf?.label"
+      :can-manage="canManage"
+      @update:open="value => { if (!value) webhookOf = null }"
     />
 
     <TokenClientsDialog

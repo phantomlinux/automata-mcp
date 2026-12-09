@@ -62,6 +62,11 @@
 created on, so no tool takes a connection argument, and Claude cannot address the
 wrong number or the wrong database. Connect several and give each its own token.
 
+**Webhooks (WhatsApp).** A token can also notify a URL of yours when new
+messages arrive in a chat it can read — **Webhook** on its row. The notice names
+the chat and carries no content; the agent it wakes reads with the same token.
+See [Message webhooks](webhooks.md).
+
 ## Organizations and roles
 
 Connections belong to an **organization**, not to a person. Signing up creates
