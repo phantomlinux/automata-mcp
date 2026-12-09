@@ -6,12 +6,14 @@ import type { AppInstance, AppMcpToken, AppMessageWebhook, AppMessageWebhookEven
 import { CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from './chat-jid'
 import {
   abortable,
+  admitChat,
   allowlistAdmits,
   buildHintBody,
   DEBOUNCE_MS,
   DELIVERY_DEADLINE_MS,
   DELIVERY_FINISH_MARGIN_MS,
   DELIVERY_WORK_DEADLINE_MS,
+  isHintChatJid,
   isRetryableStatus,
   LEASE_MS,
   MAX_DELIVERY_ATTEMPTS,
@@ -43,8 +45,11 @@ import {
  * through read-messages. Before every POST the token is authorized again
  * (`authorizeToken`, the very decision `resolveMcpAuth` makes), plus the
  * limit refusal, `read-messages` in its tool scope and the literal chat in its
- * chat scope. Anything failing = the row is `dropped`, nothing sent: revoking,
- * unassigning or narrowing a token stops its webhook on the next delivery.
+ * chat scope (the allowlist also admits the chat's LID/phone partner, from the
+ * message DB's links). Then the message DB must hold a received message in
+ * that chat since the event's first one. Anything failing = the row is
+ * `dropped`, nothing sent: revoking, unassigning or narrowing a token stops
+ * its webhook on the next delivery.
  *
  * **The receiver is a user-chosen address.** Checked by `assertPublicUrl` at
  * save and again at every delivery, dialled pinned to the approved address
@@ -544,24 +549,73 @@ async function recordAttempt(
   })
 }
 
-/** Why a token no longer gets hints, or `undefined` when it does. */
-async function refusalFor(webhook: AppMessageWebhook, e: AppMessageWebhookEvent): Promise<string | undefined> {
-  // Throws on a read failure: retried, never dropped (an outage is not a revocation).
+const MESSAGE_DB_UNAVAILABLE = 'message database not available'
+
+/**
+ * Why a token no longer gets hints, or the connection to read for the live
+ * check when it does. Throws on a read failure: retried, never dropped (an
+ * outage is not a revocation).
+ */
+async function refusalFor(
+  webhook: AppMessageWebhook,
+  e: AppMessageWebhookEvent,
+): Promise<{ refusal: string } | { instance: AppInstance }> {
   const auth = await authorizeToken(webhook.token_id)
-  if (!auth) return 'the token no longer authorizes (revoked, expired, or its holder lost access)'
-  if (auth.kind !== 'whatsapp') return 'the token is not for a WhatsApp connection'
-  if (auth.instance.id !== webhook.instance) return 'the token is bound to a different connection'
+  if (!auth) return { refusal: 'the token no longer authorizes (revoked, expired, or its holder lost access)' }
+  if (auth.kind !== 'whatsapp') return { refusal: 'the token is not for a WhatsApp connection' }
+  if (auth.instance.id !== webhook.instance) return { refusal: 'the token is bound to a different connection' }
   if (await mcpLimitRefusal(auth.instance.org, auth.tokenId, auth.limits)) {
-    return 'the organization is over its plan limits and this token is beyond them'
+    return { refusal: 'the organization is over its plan limits and this token is beyond them' }
   }
   // The tool the woken agent calls; the same check as its `enabled` gate.
-  if (!scopeGrantsTool(auth.scope, 'read-messages')) return 'the token may not call read-messages'
-  // Literal, as read-messages matches it.
-  if (!isChatAllowed(auth.scope, e.chat_jid)) return 'the chat is outside the token\'s scope'
-  if (!allowlistAdmits(allowlistOf(webhook.chat_allowlist), e.chat_jid)) {
-    return 'the chat is not on the webhook\'s list'
+  if (!scopeGrantsTool(auth.scope, 'read-messages')) return { refusal: 'the token may not call read-messages' }
+
+  const inScope = (jid: string) => isChatAllowed(auth.scope, jid)
+  const allowlist = allowlistOf(webhook.chat_allowlist)
+  // Common path: literal on both, no link read.
+  if (inScope(e.chat_jid) && allowlistAdmits(allowlist, e.chat_jid)) return { instance: auth.instance }
+
+  // Links from this account's rows, never the payload's remoteJidAlt.
+  if (!canReadMessages(auth.instance)) return { refusal: MESSAGE_DB_UNAVAILABLE }
+  const links = await lidLinks(auth.instance)
+  // Read failed with nothing cached: "could not check", not "not linked".
+  if (!links.available) throw new Error('LID links could not be read')
+  const admission = admitChat({ chatJid: e.chat_jid, partner: linkedJidOf(links, e.chat_jid), inScope, allowlist })
+  if (admission.ok) return { instance: auth.instance }
+  switch (admission.reason) {
+    case 'scope':
+      return { refusal: 'the chat is outside the token\'s scope' }
+    case 'partner-only':
+      return { refusal: 'the chat is outside the token\'s scope (its linked id is in scope, but read-messages would not return these messages)' }
+    case 'allowlist':
+      return { refusal: 'the chat is not on the webhook\'s list' }
+    default:
+      return assertNever(admission.reason, 'chat admission')
   }
-  return undefined
+}
+
+/** Slack on the live read's lower bound: `first_message_at` came from seconds, clamped to now. */
+const LIVE_READ_SLACK_S = 1
+
+/**
+ * Payload = hint, live read = fact: the event's chat holds a received message
+ * stamped at or after the event's first one. Delivery is ≥ DEBOUNCE_MS after
+ * the upsert Evolution sent once the row was written, so one miss is a real miss.
+ *
+ * Reads the event's own chat only: that is where Evolution stored what it
+ * reported, `refusalFor` has required it in scope (so read-messages on it
+ * returns those rows), and the partner's rows can't confirm a hint about it.
+ */
+async function liveReadFinding(
+  instance: AppInstance,
+  e: AppMessageWebhookEvent,
+  signal: AbortSignal,
+): Promise<{ drop: string } | { confirmed: true }> {
+  if (!canReadMessages(instance)) return { drop: MESSAGE_DB_UNAVAILABLE }
+  const sinceMs = Date.parse(e.first_message_at)
+  const found = await hasInboundSince(instance, [e.chat_jid], Math.floor(sinceMs / 1000) - LIVE_READ_SLACK_S, signal)
+  if (found) return { confirmed: true }
+  return { drop: `no new message in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
 }
 
 type PostOutcome =
@@ -655,9 +709,9 @@ function postPinned(
  * only when it could not even close it.
  *
  * Order matters: the slow, unbounded part (the guard's DNS) runs first, then
- * the token is authorized, then the claim is fenced, then the dial — so a
- * revocation or a reclaim that happened while DNS stalled is seen before
- * anything is sent.
+ * the token and chat are authorized, then the message DB confirms the hint,
+ * then the claim is fenced, then the dial — so a revocation or a reclaim that
+ * happened while DNS stalled is seen before anything is sent.
  */
 export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promise<void> {
   const sql = await appDb()
@@ -697,18 +751,42 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
 
   // 2. Authorize, now — after the wait above. The per-webhook rate cap was
   // spent at claim time (claimMessageWebhookEvents).
-  let refusal: string | undefined
+  let decision: Awaited<ReturnType<typeof refusalFor>>
   try {
-    refusal = await refusalFor(webhook, e)
+    decision = await refusalFor(webhook, e)
   }
   catch (error) {
     log(`${what}: could not authorize the token, will retry:`, error)
-    await retryOrFail(e, { lastError: 'could not check the token (app database unavailable)' })
+    await retryOrFail(e, { lastError: 'could not check the token or the chat\'s links (database unavailable)' })
     return
   }
-  if (refusal) {
-    console.info(`[message-webhooks] ${what} dropped: ${refusal}`)
-    await finish(e, { status: 'dropped', lastError: refusal })
+  if ('refusal' in decision) {
+    console.info(`[message-webhooks] ${what} dropped: ${decision.refusal}`)
+    await finish(e, { status: 'dropped', lastError: decision.refusal })
+    return
+  }
+  if (signal.aborted) {
+    await timedOut()
+    return
+  }
+
+  // 3. Live read: the message DB confirms the hint before anything is sent.
+  let finding: Awaited<ReturnType<typeof liveReadFinding>>
+  try {
+    finding = await liveReadFinding(decision.instance, e, signal)
+  }
+  catch (error) {
+    if (signal.aborted) {
+      await timedOut()
+      return
+    }
+    log(`${what}: could not confirm the hint in the message database, will retry:`, error)
+    await retryOrFail(e, { lastError: 'could not confirm the new message (message database unavailable)' })
+    return
+  }
+  if ('drop' in finding) {
+    console.info(`[message-webhooks] ${what} dropped: ${finding.drop}`)
+    await finish(e, { status: 'dropped', lastError: finding.drop })
     return
   }
   if (address === undefined) {
@@ -721,7 +799,14 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     return
   }
 
+  // A row queued before the extractor's strict shapes: never into a prompt.
+  if (!isHintChatJid(e.chat_jid)) {
+    await finish(e, { status: 'dropped', lastError: 'the chat id is not a strict WhatsApp chat id' })
+    return
+  }
+
   const timestamp = Math.floor(Date.now() / 1000)
+  // Our own row's values only: ids, the validated chat id, times, count.
   const body = buildHintBody({
     eventId: e.id,
     connectionId: webhook.instance,
@@ -742,7 +827,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     headers[webhook.auth_header_name] = webhook.auth_header_value
   }
 
-  // 3. Fence: still our claim, lease not lapsed, not past the work deadline.
+  // 4. Fence: still our claim, lease not lapsed, not past the work deadline.
   let live: boolean
   try {
     live = await claimStillLive(e)
@@ -761,7 +846,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     return
   }
 
-  // 4. Dial — nothing awaited since the fence; postPinned creates the request synchronously.
+  // 5. Dial — nothing awaited since the fence; postPinned creates the request synchronously.
   const started = performance.now()
   const outcome = await postPinned(webhook.url, address, headers, body, signal)
   const durationMs = performance.now() - started

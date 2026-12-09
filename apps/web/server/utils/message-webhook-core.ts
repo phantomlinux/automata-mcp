@@ -91,7 +91,8 @@ type Rec = Record<string, unknown>
 const isRecord = (value: unknown): value is Rec =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-function validChatJid(value: unknown): value is string {
+/** One of the strict chat shapes a hint may name — the only ones it ever does. */
+export function isHintChatJid(value: unknown): value is string {
   return typeof value === 'string' && CHAT_JID_SHAPES.some(shape => shape.test(value))
 }
 
@@ -163,7 +164,7 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
     // would wake itself.
     if (key.fromMe === true) continue
     const jid = key.remoteJid
-    if (!validChatJid(jid)) continue
+    if (!isHintChatJid(jid)) continue
     // Outside the shapes already; kept so loosening them can't let these in.
     if (jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) continue
     // Group stubs (created, member added, …): read-messages shows an empty row.
@@ -311,6 +312,8 @@ export function buildHintBody(e: {
   count: number
   timestamp: number
 }): string {
+  // The chat id reaches the receiver's prompt; callers check first, this is the backstop.
+  if (!isHintChatJid(e.chatJid)) throw new TypeError('hint chatJid is not a strict chat id')
   // Explicit fields, never a spread: a caller can't add content by passing more.
   return JSON.stringify({
     type: 'whatsapp.messages.new',
@@ -334,6 +337,35 @@ export function buildHintBody(e: {
 export function allowlistAdmits(allowlist: string[] | undefined | null, chatJid: string): boolean {
   if (allowlist == null) return true
   return allowlist.includes(chatJid)
+}
+
+export type ChatAdmission =
+  | { ok: true }
+  | { ok: false, reason: 'scope' | 'partner-only' | 'allowlist' }
+
+/**
+ * Whether a hint about `chatJid` may go out, given the token's literal chat
+ * scope, the webhook's allowlist and `partner` — the same person's other id
+ * from the message DB's LID links (whatsapp-identity.ts), never the payload.
+ *
+ * Scope stays literal on the event's chat: its new rows are stored under it,
+ * and read-messages returns them only when it is in scope (a link never lets
+ * a token read the other half — expandChat). Partner in scope, chat not = the
+ * agent would wake to nothing it can read: `partner-only`, its own reason.
+ * The allowlist is the owner's narrowing of one person: either id admits.
+ */
+export function admitChat(a: {
+  chatJid: string
+  partner: string | undefined
+  inScope: (jid: string) => boolean
+  allowlist: string[] | null
+}): ChatAdmission {
+  if (!a.inScope(a.chatJid)) {
+    return { ok: false, reason: a.partner !== undefined && a.inScope(a.partner) ? 'partner-only' : 'scope' }
+  }
+  if (allowlistAdmits(a.allowlist, a.chatJid)) return { ok: true }
+  if (a.partner !== undefined && allowlistAdmits(a.allowlist, a.partner)) return { ok: true }
+  return { ok: false, reason: 'allowlist' }
 }
 
 const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/

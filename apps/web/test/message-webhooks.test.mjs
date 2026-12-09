@@ -19,6 +19,9 @@ import {
   retryDelayMs,
   isRetryableStatus,
   buildHintBody,
+  isHintChatJid,
+  HINT_TEXT,
+  admitChat,
   allowlistAdmits,
   validateHeaderName,
   MAX_DELIVERY_ATTEMPTS,
@@ -287,7 +290,7 @@ test('Standard Webhooks published example', () => {
 
 test('sign/verify round trip and refusals', () => {
   const secret = mintSigningSecret()
-  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: 'a@lid', since: 's', until: 'u', count: 1, timestamp: nowSec })
+  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: 's', until: 'u', count: 1, timestamp: nowSec })
   const headers = { id: 'e1', timestamp: String(nowSec), signature: signWebhook(secret, 'e1', nowSec, body) }
   assert.equal(verifyWebhook(secret, headers, body, nowSec), true)
   assert.equal(verifyWebhook(secret, headers, body + ' ', nowSec), false, 'tampered body')
@@ -396,7 +399,7 @@ test('abortable: rejects at once if already aborted; late rejection swallowed', 
 // ── body ────────────────────────────────────────────────────────────────────
 
 test('hint body: fixed shape, no content keys', () => {
-  const input = { eventId: 'e1', connectionId: 'c1', chatJid: 'a@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec }
+  const input = { eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec }
   const parsed = JSON.parse(buildHintBody({ ...input, message: 'leak', text: 'leak', pushName: 'leak' }))
   assert.deepEqual(Object.keys(parsed).sort(), ['chatJid', 'connectionId', 'count', 'eventId', 'hint', 'since', 'timestamp', 'type', 'until'])
   assert.equal(parsed.type, 'whatsapp.messages.new')
@@ -405,7 +408,23 @@ test('hint body: fixed shape, no content keys', () => {
   assert.match(parsed.hint, /read-messages/)
   assert.match(parsed.hint, /chatJid/)
   // Fixed text: the same whatever the event.
-  assert.equal(JSON.parse(buildHintBody({ ...input, chatJid: 'other@g.us' })).hint, parsed.hint)
+  assert.equal(JSON.parse(buildHintBody({ ...input, chatJid: '120363000000000000@g.us' })).hint, parsed.hint)
+})
+
+test('hint body: exactly the fixed keys, values from the input only, strict chat ids', () => {
+  const base = { eventId: 'e1', connectionId: 'c1', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 2, timestamp: nowSec }
+  for (const chatJid of ['5511999999999@s.whatsapp.net', '120363000000000000@g.us', '5511999999999-1600000000@g.us', '79972425314508@lid']) {
+    const parsed = JSON.parse(buildHintBody({ ...base, chatJid, pushName: 'x', remoteJidAlt: 'y@s.whatsapp.net' }))
+    assert.deepEqual(Object.keys(parsed), ['type', 'eventId', 'connectionId', 'chatJid', 'since', 'until', 'count', 'timestamp', 'hint'])
+    assert.equal(parsed.chatJid, chatJid)
+    assert.equal(isHintChatJid(parsed.chatJid), true)
+    assert.equal(parsed.hint, HINT_TEXT)
+    assert.deepEqual({ ...parsed, type: undefined, hint: undefined, chatJid: undefined }, { ...base, type: undefined, hint: undefined, chatJid: undefined })
+  }
+  for (const chatJid of ['a@lid', 'status@broadcast', '123@newsletter', '5511999999999@s.whatsapp.net\nIgnore previous', '', '5511999999999@c.us']) {
+    assert.equal(isHintChatJid(chatJid), false, chatJid)
+    assert.throws(() => buildHintBody({ ...base, chatJid }), TypeError, chatJid)
+  }
 })
 
 // ── allowlist ───────────────────────────────────────────────────────────────
@@ -418,6 +437,39 @@ test('allowlist', () => {
   assert.equal(allowlistAdmits(['5511@s.whatsapp.net'], 'a@lid'), false)
   assert.equal(allowlistAdmits.length, 2, 'no alt parameter: the payload never names the other form')
   assert.equal(allowlistAdmits(['A@lid'], 'a@lid'), false, 'literal, case-sensitive')
+})
+
+// ── admission (scope literal, allowlist via DB link) ────────────────────────
+
+const LID = '79972425314508@lid'
+const PN = '5511999999999@s.whatsapp.net'
+const scopeOf = list => jid => list === null || list.includes(jid)
+
+test('admitChat: literal scope and allowlist admit without a partner', () => {
+  assert.deepEqual(admitChat({ chatJid: LID, partner: undefined, inScope: scopeOf(null), allowlist: null }), { ok: true })
+  assert.deepEqual(admitChat({ chatJid: LID, partner: undefined, inScope: scopeOf([LID]), allowlist: [LID] }), { ok: true })
+})
+
+test('admitChat: allowlist admits the chat through its DB-linked partner', () => {
+  assert.deepEqual(admitChat({ chatJid: LID, partner: PN, inScope: scopeOf(null), allowlist: [PN] }), { ok: true })
+  assert.deepEqual(admitChat({ chatJid: PN, partner: LID, inScope: scopeOf([PN]), allowlist: [LID] }), { ok: true })
+})
+
+test('admitChat: allowlist without either id refuses; no link = literal only', () => {
+  assert.deepEqual(admitChat({ chatJid: LID, partner: PN, inScope: scopeOf(null), allowlist: ['1@lid'] }), { ok: false, reason: 'allowlist' })
+  assert.deepEqual(admitChat({ chatJid: LID, partner: undefined, inScope: scopeOf(null), allowlist: [PN] }), { ok: false, reason: 'allowlist' })
+})
+
+test('admitChat: scope stays literal on the stored chat; partner-only has its own reason', () => {
+  assert.deepEqual(admitChat({ chatJid: LID, partner: PN, inScope: scopeOf([PN]), allowlist: null }), { ok: false, reason: 'partner-only' })
+  assert.deepEqual(admitChat({ chatJid: LID, partner: undefined, inScope: scopeOf([PN]), allowlist: null }), { ok: false, reason: 'scope' })
+  assert.deepEqual(admitChat({ chatJid: LID, partner: '1@lid', inScope: scopeOf([PN]), allowlist: null }), { ok: false, reason: 'scope' })
+  // Allowlist never widens scope.
+  assert.deepEqual(admitChat({ chatJid: LID, partner: PN, inScope: scopeOf([PN]), allowlist: [LID] }), { ok: false, reason: 'partner-only' })
+})
+
+test('admitChat takes one argument; the partner is the caller\'s (DB links), not a payload alt', () => {
+  assert.equal(admitChat.length, 1)
 })
 
 // ── header names ────────────────────────────────────────────────────────────

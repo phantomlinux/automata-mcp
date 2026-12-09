@@ -552,6 +552,59 @@ export async function readLastInbound(instance: AppInstance): Promise<LastInboun
   }
 }
 
+/** Statement timeout of `hasInboundSince`: a check before one webhook POST, not a read anyone waits on. */
+const INBOUND_SINCE_TIMEOUT_MS = 5_000
+
+/**
+ * Whether any of `jids` holds a received message (`fromMe` not true) stamped
+ * at or after `sinceSec` — a message webhook's live read (#381): Evolution's
+ * `messages.upsert` is unsigned, so a hint goes out only once this account's
+ * own rows confirm it.
+ *
+ * `jids` empty = false, never account-wide. WhatsApp's own timestamp, as
+ * everywhere here. Served by the per-chat index (`message_instance_chat_ts_idx`)
+ * or `message_instance_ts_idx`; without either it is a filter over the
+ * account's rows, bounded by its own timeout.
+ *
+ * Bounded twice: `statement_timeout` in a read-only transaction, and `signal`,
+ * which sends a CancelRequest. Raw driver errors (and the shared slot's 429) —
+ * the caller retries on any of them.
+ */
+export async function hasInboundSince(
+  instance: AppInstance,
+  jids: readonly string[],
+  sinceSec: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (jids.length === 0) return false
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+  signal.throwIfAborted()
+
+  const [row] = await query(sql => sql.begin('read only', async (tx) => {
+    await tx`SELECT set_config('statement_timeout', ${String(INBOUND_SINCE_TIMEOUT_MS)}, true)`
+    const statement = tx<Array<{ found: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM "Message" m
+        WHERE m."instanceId" = ${instanceId}
+          AND m.key->>'remoteJid' = ANY(${[...jids]}::text[])
+          AND m."messageTimestamp" >= ${Math.floor(sinceSec)}
+          AND (m.key->>'fromMe') IS DISTINCT FROM 'true'
+      ) AS found
+    `
+    if (signal.aborted) statement.cancel()
+    const onAbort = () => statement.cancel()
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await statement
+    }
+    finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }))
+  return row?.found === true
+}
+
 /** One message this app sent, as `/message/sendText` answered it. */
 export interface SentMessageRef {
   /** `key.id` of the stored row. */

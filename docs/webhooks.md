@@ -58,6 +58,31 @@ of its scope or the chat out of its chat list, or let the organization fall over
 its plan limits so this token stops answering — and the next notice is
 **dropped**, not sent. There is no second list of "which chats" to forget about.
 
+**Chat scope is checked on the chat the messages are stored under**, literally,
+as `read-messages` checks it. A token scoped only to a person's phone-number
+chat is not notified about messages stored under their `@lid` (or the other way
+round): `read-messages` would not return them to that token, so the notice is
+dropped with *the chat is outside the token's scope (its linked id is in scope,
+…)*. Tick the person's row in the token's chats — it includes both ids — to be
+notified for both. The notice names the chat the messages are under.
+
+**Confirmed before it is sent.** Evolution's notification to Automata is
+unsigned, so it is treated as a hint too: before every POST, Automata checks
+the connection's message database for a received message (not one the account
+sent) in that chat stamped at or after the notice's `since` (1 s slack). None →
+the notice is **dropped** with *no new message in the chat since <time>; hint
+not confirmed*. Delivery is at least 10 s after Evolution reported the message,
+which it does after storing it, so a miss is a real miss. A connection without
+a message database (see [WhatsApp connections](whatsapp.md)) can't confirm
+anything: its notices are dropped with *message database not available*. A
+database error or timeout is retried like a failed POST.
+
+**Not re-checked:** what the message says (nothing about content is read or
+sent), whether it was deleted for everyone since, which kind of row confirmed it
+(any received row in the chat counts, a reaction included — reactions and
+other control records are filtered when Evolution reports them, not again
+here), and whether the agent has already read it.
+
 ## Setting it up
 
 ### In the app
@@ -74,7 +99,10 @@ has **Webhook** in its row:
 - **Chats** — one full chat id per line (`5511999999999@s.whatsapp.net`,
   `120363…@g.us`, `…@lid`). Empty = every chat the token can read. The list only
   **narrows** the token's scope; a chat outside the token's scope is never
-  notified, listed or not. Either addressing form of a LID-merged chat matches.
+  notified, listed or not. A person stored under both a `@lid` and a phone
+  number matches the list through either id — but only where the connection's
+  own message database links the two (the same links `read-messages` merges
+  on), looked up at delivery; the notification's payload never decides it.
 - **Enabled** — off keeps the settings and sends nothing.
 - **Rotate signing secret** — issues a new one; see below.
 - **Delete webhook** — removes it and its delivery history. The token keeps
@@ -305,7 +333,8 @@ chats the token reaches.
 The **Webhook** dialog lists the 50 newest notices: when, which chat, how many
 messages, status (`pending`, `delivering`, `delivered`, `failed`, `dropped`),
 attempts, the last HTTP status and error. A `dropped` notice says why (token
-revoked, chat out of scope, webhook off, held 24 h without
+revoked, chat out of scope, webhook off, no new message in the chat (hint not
+confirmed), message database not available, held 24 h without
 `NUXT_WEBHOOK_SECRET`, …).
 
 Operators can read the tables directly:
