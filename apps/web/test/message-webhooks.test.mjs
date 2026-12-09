@@ -25,8 +25,12 @@ import {
   DEBOUNCE_MS,
   WEBHOOK_RATE_PER_MINUTE,
   DELIVERY_DEADLINE_MS,
+  DELIVERY_WORK_DEADLINE_MS,
+  DELIVERY_FINISH_MARGIN_MS,
   LEASE_MS,
+  abortable,
 } from '../server/utils/message-webhook-core.ts'
+import { getEventListeners } from 'node:events'
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0)
 const nowSec = Math.floor(NOW / 1000)
@@ -345,6 +349,48 @@ test('constants', () => {
   assert.equal(DELIVERY_DEADLINE_MS, 10_000)
   assert.equal(LEASE_MS, 60_000)
   assert.ok(LEASE_MS > DELIVERY_DEADLINE_MS)
+  // The per-claim signal stops the work, and the closing write lands, while
+  // the claim is still live; the POST fits inside the work deadline.
+  assert.equal(DELIVERY_WORK_DEADLINE_MS, 30_000)
+  assert.ok(DELIVERY_DEADLINE_MS < DELIVERY_WORK_DEADLINE_MS)
+  assert.ok(DELIVERY_WORK_DEADLINE_MS + DELIVERY_FINISH_MARGIN_MS < LEASE_MS)
+})
+
+// ── abortable ───────────────────────────────────────────────────────────────
+
+test('abortable: resolves with the work, listener removed', async () => {
+  const ac = new AbortController()
+  assert.equal(await abortable(Promise.resolve(42), ac.signal), 42)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+})
+
+test('abortable: passes the work\'s rejection through, listener removed', async () => {
+  const ac = new AbortController()
+  await assert.rejects(abortable(Promise.reject(new Error('boom')), ac.signal), /boom/)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+})
+
+test('abortable: rejects as soon as the signal aborts, before the work settles', async () => {
+  const ac = new AbortController()
+  let settle
+  const work = new Promise((resolve) => { settle = resolve })
+  const p = abortable(work, ac.signal)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 1)
+  ac.abort(new Error('deadline'))
+  await assert.rejects(p, /deadline/)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+  settle('late') // late outcome ignored
+})
+
+test('abortable: rejects at once if already aborted; late rejection swallowed', async () => {
+  const ac = new AbortController()
+  ac.abort(new Error('already'))
+  let fail
+  const work = new Promise((_, reject) => { fail = reject })
+  await assert.rejects(abortable(work, ac.signal), /already/)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+  fail(new Error('late')) // must not surface as an unhandled rejection
+  await new Promise(resolve => setImmediate(resolve))
 })
 
 // ── body ────────────────────────────────────────────────────────────────────

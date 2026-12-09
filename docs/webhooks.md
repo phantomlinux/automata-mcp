@@ -227,12 +227,22 @@ delivery**:
 
 Every web replica runs the delivery worker. A notice is claimed under a
 transaction advisory lock (claims from all replicas run one at a time, which is
-also what keeps the per-webhook cap exact) with a 60-second lease, and every write that finishes
-it is fenced on that lease, so two replicas never deliver one notice at the same
-time and a replica that died mid-delivery is taken over when its lease lapses.
-That makes delivery **at-least-once**: a crash after the receiver answered but
-before the row was closed sends that notice again, with the same `webhook-id`.
-Deduplicate on it.
+also what keeps the per-webhook cap exact) with a 60-second lease. Each claim
+carries its own id, and what is fenced on it is:
+
+- **every write that closes the notice** (delivered, failed, dropped, queued
+  for retry) — a claim that has been lost meanwhile writes nothing;
+- **the dial itself** — just before connecting, after the token and chat have
+  been checked again, the worker confirms the claim is still its own and the
+  lease has not lapsed, and otherwise sends nothing.
+
+A delivery's work (address lookup, checks, the POST) is cancelled after
+30 seconds, well inside the lease, and then retried. A replica that died
+mid-delivery is taken over when its lease lapses.
+
+Delivery stays **at-least-once**: if a process dies after your receiver
+processed a notice but before the result was recorded, the notice is sent
+again with the same `webhook-id`. Deduplicate on it.
 
 ## The Evolution side
 

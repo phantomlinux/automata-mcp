@@ -1,16 +1,17 @@
 import { assertNever } from '#shared/connection'
-import { randomBytes } from 'node:crypto'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
-import { hostname } from 'node:os'
 import type { AppInstance, AppMcpToken, AppMessageWebhook, AppMessageWebhookEvent, Db, MessageWebhookEventStatus } from './app-db'
 import { CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from './chat-jid'
 import {
+  abortable,
   allowlistAdmits,
   buildHintBody,
   DEBOUNCE_MS,
   DELIVERY_DEADLINE_MS,
+  DELIVERY_FINISH_MARGIN_MS,
+  DELIVERY_WORK_DEADLINE_MS,
   isRetryableStatus,
   LEASE_MS,
   MAX_DELIVERY_ATTEMPTS,
@@ -78,16 +79,12 @@ export const ENQUEUE_DEADLINE_MS = 3_000
 const EVENT_RETENTION = '7 days'
 /** Worker tick; enqueue kicks it as well, so this is only the floor. */
 const WORKER_INTERVAL_MS = 2_000
-/** Rows claimed per pass. */
-const CLAIM_LIMIT = 20
-/** Deliveries in flight per process. */
-const DELIVERY_CONCURRENCY = 4
 /**
- * One delivery's whole run: auth reads, the guard's DNS, the POST, the
- * finishing write. Below the lease, so a stuck item is let go before another
- * worker may claim its row.
+ * Rows claimed per pass = deliveries in flight per process. Every claimed row
+ * starts at once: its work deadline runs from the claim, so a row queued
+ * behind slow ones would time out unstarted.
  */
-const DELIVERY_WORK_DEADLINE_MS = DELIVERY_DEADLINE_MS + 20_000
+const CLAIM_LIMIT = 4
 /** `last_error` column bound. */
 const MAX_ERROR = 500
 
@@ -414,10 +411,21 @@ type Finish = {
 }
 
 /**
- * Close a claimed row. Fenced on the lease: a worker whose lease lapsed (and
- * whose row another worker reclaimed) writes nothing.
+ * A row as one claim took it. `lease_owner` is minted per claim and `attempts`
+ * moves with every claim, so together they name this claim and no other:
+ * every write closing the row is fenced on both.
  */
-async function finish(owner: string, id: string, f: Finish): Promise<boolean> {
+export interface ClaimedEvent extends AppMessageWebhookEvent {
+  lease_owner: string
+}
+
+/** A fenced write matched nothing: the row was reclaimed, or finished, meanwhile. */
+function claimLost(e: ClaimedEvent): void {
+  log(`event ${e.id}: claim lost, nothing written`)
+}
+
+/** Close a claimed row, fenced on the claim. */
+async function finish(e: ClaimedEvent, f: Finish): Promise<void> {
   const sql = await appDb()
   const result = await sql`
     UPDATE app.message_webhook_events SET
@@ -426,9 +434,26 @@ async function finish(owner: string, id: string, f: Finish): Promise<boolean> {
       last_error = ${f.lastError === undefined ? null : clip(f.lastError)},
       delivered_at = CASE WHEN ${f.status === 'delivered'}::boolean THEN now() ELSE delivered_at END,
       lease_until = NULL, lease_owner = NULL
-    WHERE id = ${id} AND lease_owner = ${owner} AND status = 'delivering'
+    WHERE id = ${e.id} AND status = 'delivering'
+      AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
   `
-  return result.count > 0
+  if (result.count === 0) claimLost(e)
+}
+
+/**
+ * The last check before dialling: this claim still holds the row and its
+ * lease has not lapsed (by the DB's clock, which the claim used too).
+ */
+async function claimStillLive(e: ClaimedEvent): Promise<boolean> {
+  const sql = await appDb()
+  const rows = await sql`
+    UPDATE app.message_webhook_events SET lease_until = lease_until
+    WHERE id = ${e.id} AND status = 'delivering'
+      AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
+      AND lease_until > clock_timestamp()
+    RETURNING 1
+  `
+  return rows.length > 0
 }
 
 /**
@@ -443,14 +468,13 @@ async function finish(owner: string, id: string, f: Finish): Promise<boolean> {
  * again at the debounce pace.
  *
  * One transaction, in an order the partial unique index allows: this row is
- * locked and its lease checked first (a lapsed worker must not drop someone
+ * locked and its claim checked first (a lost claim must not drop someone
  * else's messages), the other row dropped (fenced: still pending), and only
  * then this row set back to `pending`. An enqueue landing in between raises
  * 23505 on the last write; the next pass sees its row and merges it.
  */
 async function backToPending(
-  owner: string,
-  e: AppMessageWebhookEvent,
+  e: ClaimedEvent,
   delayMs: number,
   opts: { lastStatus?: number, lastError?: string } = {},
 ): Promise<void> {
@@ -459,14 +483,14 @@ async function backToPending(
   type Folded = Pick<AppMessageWebhookEvent, 'id' | 'message_count' | 'first_message_at' | 'last_message_at'>
   for (let pass = 0; pass < 3; pass++) {
     try {
-      await sql.begin(async (tx) => {
+      const held = await sql.begin(async (tx) => {
         const [mine] = await tx<{ id: string }[]>`
           SELECT id FROM app.message_webhook_events
-          WHERE id = ${e.id} AND lease_owner = ${owner} AND status = 'delivering'
+          WHERE id = ${e.id} AND status = 'delivering'
+            AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
           FOR UPDATE
         `
-        // Our lease lapsed and another worker has the row: write nothing.
-        if (!mine) return
+        if (!mine) return false
         const [other] = await tx<Folded[]>`
           SELECT id, message_count, first_message_at, last_message_at
           FROM app.message_webhook_events
@@ -493,9 +517,12 @@ async function backToPending(
             last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
             last_error = coalesce(${lastError}::text, last_error),
             lease_until = NULL, lease_owner = NULL
-          WHERE id = ${e.id} AND lease_owner = ${owner} AND status = 'delivering'
+          WHERE id = ${e.id} AND status = 'delivering'
+            AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
         `
+        return true
       })
+      if (!held) claimLost(e)
       return
     }
     catch (error) {
@@ -549,35 +576,43 @@ type PostOutcome =
   | { kind: 'refused', error: string }
   | { kind: 'network', error: string }
 
+const workDeadlineError = `delivery ran past its ${DELIVERY_WORK_DEADLINE_MS / 1000} s deadline`
+
 /**
- * One POST, dialled at the address the guard approved just now — the same
- * pinning as send-image.ts' `getPinned`, so nothing can rebind between check
- * and dial. Redirects are not followed.
+ * One POST, dialled at `address` — the one the guard approved for this
+ * delivery — the same pinning as send-image.ts' `getPinned`, so nothing can
+ * rebind between check and dial. Redirects are not followed.
+ *
+ * Not async: the request is created synchronously, so a caller that has just
+ * passed its claim fence dials with nothing awaited in between.
  *
  * The status line is the answer: the outcome resolves as soon as the response
  * headers arrive, so a 2xx whose body trickles is a delivery, not a timeout.
  * The body is then drained in the background (so the exchange can finish),
- * discarded, cut at `MAX_RESPONSE_BYTES` or by the deadline's abort, and the
- * socket destroyed; anything going wrong after that is ignored.
+ * discarded, cut at `MAX_RESPONSE_BYTES` or by either deadline's abort, and
+ * the socket destroyed; anything going wrong after that is ignored.
  */
-async function postPinned(rawUrl: string, headers: Record<string, string>, body: string): Promise<PostOutcome> {
-  let address: string
-  try {
-    ;({ address } = await assertPublicUrl(rawUrl, 'Webhook URL'))
-  }
-  catch (error) {
-    return { kind: 'refused', error: (error as { message?: string }).message ?? 'address refused' }
-  }
+function postPinned(
+  rawUrl: string,
+  address: string,
+  headers: Record<string, string>,
+  body: string,
+  work: AbortSignal,
+): Promise<PostOutcome> {
   const url = new URL(rawUrl)
   const host = url.hostname.replace(/^\[|\]$/g, '')
   const secure = url.protocol === 'https:'
   const request = secure ? httpsRequest : httpRequest
-  const signal = AbortSignal.timeout(DELIVERY_DEADLINE_MS)
+  // The claim's work deadline destroys the request too, not only the POST's own.
+  const signal = AbortSignal.any([work, AbortSignal.timeout(DELIVERY_DEADLINE_MS)])
 
-  return await new Promise<PostOutcome>((resolve) => {
-    const failed = (error: Error) => resolve(signal.aborted
-      ? { kind: 'network', error: `no answer within ${DELIVERY_DEADLINE_MS / 1000} s` }
-      : { kind: 'network', error: `could not be reached (${(error as NodeJS.ErrnoException).code ?? error.message})` })
+  return new Promise<PostOutcome>((resolve) => {
+    const failed = (error: Error) => resolve(
+      work.aborted
+        ? { kind: 'network', error: workDeadlineError }
+        : signal.aborted
+          ? { kind: 'network', error: `no answer within ${DELIVERY_DEADLINE_MS / 1000} s` }
+          : { kind: 'network', error: `could not be reached (${(error as NodeJS.ErrnoException).code ?? error.message})` })
     const req = request({
       method: 'POST',
       hostname: address,
@@ -620,8 +655,18 @@ async function postPinned(rawUrl: string, headers: Record<string, string>, body:
   }))
 }
 
-/** Deliver one claimed row and close it. Throws only when it could not even close it. */
-async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<void> {
+/**
+ * Deliver one claimed row and close it. `signal` fires at the claim's work
+ * deadline: from then on nothing is dialled and the row is closed as a
+ * retryable timeout (fenced, so a claim already lost writes nothing). Throws
+ * only when it could not even close it.
+ *
+ * Order matters: the slow, unbounded part (the guard's DNS) runs first, then
+ * the token is authorized, then the claim is fenced, then the dial — so a
+ * revocation or a reclaim that happened while DNS stalled is seen before
+ * anything is sent.
+ */
+export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promise<void> {
   const sql = await appDb()
   const [webhook] = await sql<AppMessageWebhook[]>`
     SELECT * FROM app.message_webhooks WHERE token_id = ${e.webhook}
@@ -629,30 +674,57 @@ async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<v
   // Deleted meanwhile: the row went with it (cascade).
   if (!webhook) return
   const what = `event ${e.id} (webhook ${webhook.token_id}, chat ${e.chat_jid})`
+  const timedOut = () => retryOrFail(e, { lastError: `${workDeadlineError}, nothing sent` })
 
   // A row reclaimed after crashes keeps counting attempts; stop it somewhere.
   if (e.attempts > MAX_DELIVERY_ATTEMPTS) {
-    await finish(owner, e.id, { status: 'failed', lastError: 'gave up: delivery never finished' })
+    await finish(e, { status: 'failed', lastError: 'gave up: delivery never finished' })
     return
   }
   if (!webhook.enabled) {
-    await finish(owner, e.id, { status: 'dropped', lastError: 'the webhook is turned off' })
+    await finish(e, { status: 'dropped', lastError: 'the webhook is turned off' })
     return
   }
 
-  // The per-webhook rate cap was spent at claim time (runMessageWebhookWorker).
+  // 1. Where to dial. A refusal is acted on only after authorization, so a
+  // dead token still ends `dropped`, not `failed`.
+  const guardStarted = performance.now()
+  let address: string | undefined
+  let guardRefusal: string | undefined
+  try {
+    ;({ address } = await abortable(assertPublicUrl(webhook.url, 'Webhook URL'), signal))
+  }
+  catch (error) {
+    if (!signal.aborted) guardRefusal = (error as { message?: string }).message ?? 'address refused'
+  }
+  if (signal.aborted) {
+    await timedOut()
+    return
+  }
+
+  // 2. Authorize, now — after the wait above. The per-webhook rate cap was
+  // spent at claim time (claimMessageWebhookEvents).
   let refusal: string | undefined
   try {
     refusal = await refusalFor(webhook, e)
   }
   catch (error) {
     log(`${what}: could not authorize the token, will retry:`, error)
-    await retryOrFail(owner, e, { lastError: 'could not check the token (app database unavailable)' })
+    await retryOrFail(e, { lastError: 'could not check the token (app database unavailable)' })
     return
   }
   if (refusal) {
     console.info(`[message-webhooks] ${what} dropped: ${refusal}`)
-    await finish(owner, e.id, { status: 'dropped', lastError: refusal })
+    await finish(e, { status: 'dropped', lastError: refusal })
+    return
+  }
+  if (address === undefined) {
+    // The address now resolves somewhere the guard refuses. Not retried:
+    // the owner has to change the URL (or their DNS).
+    const error = guardRefusal ?? 'address refused'
+    await recordAttempt(e, { error, durationMs: performance.now() - guardStarted })
+    log(`${what} failed: ${error}`)
+    await finish(e, { status: 'failed', lastError: error })
     return
   }
 
@@ -677,38 +749,58 @@ async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<v
     headers[webhook.auth_header_name] = webhook.auth_header_value
   }
 
+  // 3. Fence: still our claim, lease not lapsed, not past the work deadline.
+  let live: boolean
+  try {
+    live = await claimStillLive(e)
+  }
+  catch (error) {
+    log(`${what}: could not check the claim, will retry:`, error)
+    await retryOrFail(e, { lastError: 'could not check the claim (app database unavailable)' })
+    return
+  }
+  if (signal.aborted) {
+    await timedOut()
+    return
+  }
+  if (!live) {
+    claimLost(e)
+    return
+  }
+
+  // 4. Dial — nothing awaited since the fence; postPinned creates the request synchronously.
   const started = performance.now()
-  const outcome = await postPinned(webhook.url, headers, body)
+  const outcome = await postPinned(webhook.url, address, headers, body, signal)
   const durationMs = performance.now() - started
 
   switch (outcome.kind) {
     case 'refused':
-      // The address now resolves somewhere the guard refuses. Not retried:
-      // the owner has to change the URL (or their DNS).
+      // node:http rejected the request as built (a header value stored before
+      // validHeader's current rule). Retrying would build it the same way.
       await recordAttempt(e, { error: outcome.error, durationMs })
       log(`${what} failed: ${outcome.error}`)
-      await finish(owner, e.id, { status: 'failed', lastError: outcome.error })
+      await finish(e, { status: 'failed', lastError: outcome.error })
       return
     case 'network':
       await recordAttempt(e, { error: outcome.error, durationMs })
-      await retryOrFail(owner, e, { lastError: outcome.error })
+      await retryOrFail(e, { lastError: outcome.error })
       return
     case 'answered': {
       const status = outcome.status
       await recordAttempt(e, { statusCode: status, durationMs })
       if (status >= 200 && status < 300) {
-        await finish(owner, e.id, { status: 'delivered', lastStatus: status })
+        await finish(e, { status: 'delivered', lastStatus: status })
         return
       }
       if (status >= 300 && status < 400) {
-        await finish(owner, e.id, { status: 'failed', lastStatus: status, lastError: 'redirects are not followed' })
+        await finish(e, { status: 'failed', lastStatus: status, lastError: 'redirects are not followed' })
         return
       }
       if (isRetryableStatus(status)) {
-        await retryOrFail(owner, e, { lastStatus: status, lastError: `answered ${status}` })
+        await retryOrFail(e, { lastStatus: status, lastError: `answered ${status}` })
         return
       }
-      await finish(owner, e.id, { status: 'failed', lastStatus: status, lastError: `answered ${status}` })
+      await finish(e, { status: 'failed', lastStatus: status, lastError: `answered ${status}` })
       return
     }
     default:
@@ -717,21 +809,21 @@ async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<v
 }
 
 async function retryOrFail(
-  owner: string,
-  e: AppMessageWebhookEvent,
+  e: ClaimedEvent,
   opts: { lastStatus?: number, lastError: string },
 ): Promise<void> {
   if (e.attempts >= MAX_DELIVERY_ATTEMPTS) {
-    await finish(owner, e.id, { status: 'failed', ...opts })
+    await finish(e, { status: 'failed', ...opts })
     return
   }
-  await backToPending(owner, e, retryDelayMs(e.attempts), opts)
+  await backToPending(e, retryDelayMs(e.attempts), opts)
 }
 
 /**
- * One pass: claim up to `limit` due rows — pending ones, and delivering ones
- * whose lease lapsed (a worker that died mid-delivery) — and deliver them.
- * Returns rows claimed.
+ * Claim up to `limit` due rows — pending ones, and delivering ones whose lease
+ * lapsed (a worker that died or stalled mid-delivery). Each claim mints its
+ * own `lease_owner`, so a stalled run's fenced writes can't match a later
+ * claim of the same row, even in the same process.
  *
  * **The per-webhook rate cap is spent here**, so a busy account can't flood its
  * receiver: a webhook gets at most `WEBHOOK_RATE_PER_MINUTE` minus its POSTs in
@@ -750,12 +842,16 @@ async function retryOrFail(
  * alone. A row reclaimed after crashes keeps counting attempts, and
  * deliverEvent fails it past `MAX_DELIVERY_ATTEMPTS`, so a lapsed lease can't
  * loop for ever.
+ *
+ * `lease_until` and `claimed_at` take `clock_timestamp()`, not `now()`: `now()`
+ * is the transaction's start, before the advisory-lock wait, and would hand
+ * out a lease already partly spent.
  */
-export async function runMessageWebhookWorker(owner: string, limit = CLAIM_LIMIT): Promise<number> {
+export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<ClaimedEvent[]> {
   const sql = await appDb()
-  const claimed = await sql.begin(async (tx) => {
+  return await sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(${CLAIM_LOCK}::bigint)`
-    return await tx<AppMessageWebhookEvent[]>`
+    return await tx<ClaimedEvent[]>`
       WITH candidates AS (
         SELECT id, webhook, due_at FROM app.message_webhook_events
         WHERE (status = 'pending' AND due_at <= now())
@@ -785,9 +881,9 @@ export async function runMessageWebhookWorker(owner: string, limit = CLAIM_LIMIT
       )
       UPDATE app.message_webhook_events e SET
         status = 'delivering',
-        lease_until = now() + ${interval(LEASE_MS)}::interval,
-        lease_owner = ${owner},
-        claimed_at = now(),
+        lease_until = clock_timestamp() + ${interval(LEASE_MS)}::interval,
+        lease_owner = gen_random_uuid()::text,
+        claimed_at = clock_timestamp(),
         attempts = e.attempts + 1
       FROM picked p
       WHERE e.id = p.id
@@ -796,16 +892,25 @@ export async function runMessageWebhookWorker(owner: string, limit = CLAIM_LIMIT
       RETURNING e.*
     `
   })
-  if (claimed.length === 0) return 0
+}
 
-  await forEachBounded(claimed, {
-    concurrency: DELIVERY_CONCURRENCY,
-    deadlineMs: DELIVERY_WORK_DEADLINE_MS,
-    what: e => `message webhook event ${e.id}`,
+/** One pass: claim due rows and deliver them. Returns rows claimed. */
+export async function runMessageWebhookWorker(limit = CLAIM_LIMIT): Promise<number> {
+  const claimed = await claimMessageWebhookEvents(limit)
+  if (claimed.length === 0) return 0
+  // Armed as the claim returns, i.e. just after its lease began.
+  const work = claimed.map(e => ({ e, signal: AbortSignal.timeout(DELIVERY_WORK_DEADLINE_MS) }))
+
+  // The signal is what stops a delivery; this outer bound only stops waiting
+  // on one whose closing write hangs, and is still inside the lease.
+  await forEachBounded(work, {
+    concurrency: work.length,
+    deadlineMs: DELIVERY_WORK_DEADLINE_MS + DELIVERY_FINISH_MARGIN_MS,
+    what: ({ e }) => `message webhook event ${e.id}`,
     // The row stays `delivering` until its lease lapses, then it is claimed
     // again and the attempt counts.
-    onError: (e, error) => log(`event ${e.id} (webhook ${e.webhook}, chat ${e.chat_jid}) did not finish:`, error),
-  }, e => deliverEvent(owner, e))
+    onError: ({ e }, error) => log(`event ${e.id} (webhook ${e.webhook}, chat ${e.chat_jid}) did not finish:`, error),
+  }, ({ e, signal }) => deliverEvent(e, signal))
 
   return claimed.length
 }
@@ -823,7 +928,6 @@ export async function pruneMessageWebhookEvents(): Promise<number> {
 
 // ── the per-process loop ───────────────────────────────────────────────────
 
-const OWNER = `${hostname()}:${process.pid}:${randomBytes(4).toString('hex')}`
 let timer: ReturnType<typeof setInterval> | undefined
 let running = false
 let again = false
@@ -842,7 +946,7 @@ async function drive(): Promise<void> {
     do {
       again = false
       // A full batch probably left more behind.
-      if (await runMessageWebhookWorker(OWNER) >= CLAIM_LIMIT) again = true
+      if (await runMessageWebhookWorker() >= CLAIM_LIMIT) again = true
     } while (again && timer)
   }
   catch (error) {

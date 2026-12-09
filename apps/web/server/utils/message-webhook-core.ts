@@ -18,7 +18,21 @@ export const DEBOUNCE_MS = 10_000
 export const WEBHOOK_RATE_PER_MINUTE = 30
 /** Whole POST, body included (user-chosen server; same reason as deadline.ts). */
 export const DELIVERY_DEADLINE_MS = 10_000
-/** A claimed event's lease; longer than one delivery's deadline. */
+/**
+ * One claimed delivery's whole run — auth reads, the guard's DNS, the POST —
+ * after which its AbortSignal fires and nothing more is dialled.
+ */
+export const DELIVERY_WORK_DEADLINE_MS = DELIVERY_DEADLINE_MS + 20_000
+/**
+ * Room after the work deadline for the closing write, before the outer
+ * per-item net gives up waiting on it.
+ */
+export const DELIVERY_FINISH_MARGIN_MS = 10_000
+/**
+ * A claimed event's lease. Must exceed DELIVERY_WORK_DEADLINE_MS +
+ * DELIVERY_FINISH_MARGIN_MS: a delivery is cancelled, and its closing write
+ * attempted, while its claim is still the live one.
+ */
 export const LEASE_MS = 60_000
 /** Tries per event before it is `failed`. */
 export const MAX_DELIVERY_ATTEMPTS = 6
@@ -249,6 +263,35 @@ export function retryDelayMs(attempt: number, random: () => number = Math.random
  */
 export function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+// ── cancellation ───────────────────────────────────────────────────────────
+
+/**
+ * Settle like `work`, or reject with the signal's reason as soon as it aborts.
+ * For work that takes no signal itself (net-guard's DNS lookup has no
+ * timeout): the waiting stops, the work is abandoned and its late outcome
+ * swallowed. The abort listener is removed once settled either way.
+ */
+export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 // ── body ───────────────────────────────────────────────────────────────────
