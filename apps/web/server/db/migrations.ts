@@ -1101,15 +1101,17 @@ export const APP_MIGRATIONS: AppMigration[] = [
         claimed_at       timestamptz,
         created          timestamptz NOT NULL DEFAULT now()
       );
-      -- Coalescing: while a chat's hint is still pending, new messages fold
+      -- Coalescing: while a chat's hint has never been sent, new messages fold
       -- into it (ON CONFLICT … DO UPDATE count + 1) instead of a second row.
-      -- Once claimed (delivering) a new message starts a fresh pending row.
+      -- Never into one that was claimed (delivering, or pending again with
+      -- attempts >= 1): the receiver may already hold its id and drop a resend
+      -- as a duplicate, so new messages there start a fresh row with a new id.
       CREATE UNIQUE INDEX message_webhook_events_pending
-        ON app.message_webhook_events (webhook, chat_jid) WHERE status = 'pending';
+        ON app.message_webhook_events (webhook, chat_jid) WHERE status = 'pending' AND attempts = 0;
       -- The worker's claim: due rows, plus delivering rows whose lease lapsed.
       CREATE INDEX message_webhook_events_due
         ON app.message_webhook_events (due_at) WHERE status IN ('pending', 'delivering');
-      -- Enqueue's spacing read: the chat's latest claim.
+      -- Enqueue's spacing reads: the chat's latest claim, and its retrying row.
       CREATE INDEX message_webhook_events_claimed
         ON app.message_webhook_events (webhook, chat_jid, claimed_at) WHERE claimed_at IS NOT NULL;
       -- Delivery history page and pruning.

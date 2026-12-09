@@ -26,7 +26,7 @@ app.message_webhook_events  (outbox + delivery log; one row = one hint)
   id uuid PK (= event id, idempotency key), webhook -> message_webhooks ON DELETE CASCADE, chat_jid,
   first_message_at, last_message_at, message_count, status pending|delivering|delivered|failed|dropped,
   attempts, due_at, lease_until, lease_owner, last_status, last_error, delivered_at, created
-  UNIQUE (webhook, chat_jid) WHERE status='pending'  -> coalescing (debounce)
+  UNIQUE (webhook, chat_jid) WHERE status='pending' AND attempts=0  -> coalescing (debounce), never-sent rows only
   INDEX (due_at) WHERE status IN ('pending','delivering')
 app.message_webhook_attempts (attempt log): event, attempt, at, status_code, error, duration_ms
 
@@ -40,7 +40,7 @@ app.message_webhook_attempts (attempt log): event, attempt, at, status_code, err
 - registerConnectionWebhook: events = CONNECTION_UPDATE + MESSAGES_UPSERT only if the connection has an enabled message webhook; re-registered on config save/delete. Same URL/secret; never a customer URL.
 
 ### Delivery flow
-Evolution MESSAGES_UPSERT -> evolution.post.ts (secret check as today) -> extractHints -> enqueue (pending row per (webhook,chat), due = now + DEBOUNCE, count++ while pending) -> ack 200 always.
+Evolution MESSAGES_UPSERT -> evolution.post.ts (secret check as today) -> extractHints -> enqueue (pending row per (webhook,chat), due = now + DEBOUNCE, count++ while pending and never claimed) -> ack 200 always.
 MESSAGES_SET / anything else -> ignored.
 Worker: claim due rows under a transaction advisory lock (claims serialized across replicas; per-webhook budget = 30/min minus attempts in the last 60 s minus in-flight), lease 60 s, per-claim owner, per-claim abort signal at 30 s -> assertPublicUrl at delivery (abortable) -> authorize token live -> scope/allowlist re-check (fail = dropped, logged) -> claim fence -> pinned dial -> POST signed body with configured auth header -> 2xx delivered | retryable (5xx/408/429/network) -> pending with due = now + backoff (cap attempts) | else failed. Each attempt logged.
 Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, until, count, timestamp, hint}. No content, no pushName.
@@ -57,4 +57,9 @@ Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, u
   - **Cancelled, not abandoned.** Each claimed row gets an AbortSignal firing at `DELIVERY_WORK_DEADLINE_MS` (30 s; + `DELIVERY_FINISH_MARGIN_MS` 10 s < `LEASE_MS` 60 s, pinned by the core test), armed when the claim returns. The guard's DNS (no timeout of its own) is wrapped in `abortable()`; the POST is destroyed on it. Aborted = retryable timeout through the fenced write. Every claimed row starts at once (claim limit = concurrency), since the deadline runs from the claim. `forEachBounded`'s per-item deadline stays as outer net only.
   - **Pre-dial fence.** Order: guard resolution → token/scope/allowlist re-check → `UPDATE … SET lease_until = lease_until WHERE <claim fence> AND lease_until > clock_timestamp() RETURNING 1` → dial with nothing awaited in between, at the address the guard returned. No row or signal aborted = nothing dialled. A revoke during a stall is therefore seen before sending.
   - Still at-least-once: a process dying after the receiver processed a POST but before the closing write is recorded leads to a reclaim and a repeat with the same `webhook-id`. The fence also can't stop a POST already in flight when another replica reclaims — the work deadline (30 s) ending well inside the lease (60 s) is what makes that not happen in normal operation.
+- No folding into a claimed row (M1). The retry-time merge (newer pending row folded into the retrying one, dropped as "merged into") sent new messages under a `webhook-id` the receiver may already hold — attempt 1 reached it, we saw a timeout/502/reset — so its dedupe dropped them and they never woke it. Now:
+  - Coalescing index = `(webhook, chat_jid) WHERE status = 'pending' AND attempts = 0`; enqueue's `ON CONFLICT` names the same predicate. A delivering or retrying row (`attempts >= 1`) is outside it, so a message arriving then inserts a fresh row with a new id.
+  - Fresh row's `due_at` = greatest(now + debounce, last claim + debounce, `due_at` of the chat's retrying row) — can't overtake the retry's back-off; a failing receiver isn't hit on two timers. A row still `delivering` has no retry `due_at` yet; the claim spacing alone bounds that case (and a fresh row due before the retry is a different id, so nothing is lost).
+  - `backToPending` = one fenced UPDATE (status, back-off `due_at`, last status/error, lease cleared); `attempts` and content kept.
+  - A chat may hold one retrying row and one fresh pending row at once; the claim treats them as independent rows (ordered by `due_at`, both under the per-webhook cap).
 - Ingress: remoteJid must be a phone (`\d{5,20}@s.whatsapp.net`), group (`\d{5,40}(-\d{5,20})?@g.us`) or LID (`\d{5,40}@lid`) chat, else skipped; group stubs (messageStubType, no message) skipped; control check runs on content unwrapped from ≤ 4 wrapper levels (deeper = ordinary message, fail open).

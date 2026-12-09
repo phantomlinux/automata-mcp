@@ -31,7 +31,8 @@ import {
  * One webhook per connector token. Evolution's `MESSAGES_UPSERT` reaches
  * api/webhook/evolution.post.ts, which turns it into hints and queues one
  * `pending` row per (webhook, chat) in `app.message_webhook_events` — later
- * messages in that chat fold into it until it is due. A per-process worker
+ * messages in that chat fold into it until it is first claimed, never after
+ * (a retry resends its id unchanged). A per-process worker
  * claims due rows under a lease — claims serialized across replicas by an
  * advisory lock, which is also where the per-webhook rate cap is spent — so
  * replicas share the queue without delivering one row twice at once.
@@ -340,11 +341,17 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
 /**
  * Queue hints from one Evolution delivery: one statement per chat, fanning out
  * to every webhook on the connection whose allowlist admits it. While a chat's
- * row is `pending` later messages fold into it and `due_at` stays put, so a
- * hint goes out at most `DEBOUNCE_MS` after the first message it covers. A new
- * row is never due before `DEBOUNCE_MS` after the chat's last claim either
- * (`claimed_at`), so one chat yields at most one hint per window even while the
- * previous hint is still in flight.
+ * row is `pending` and never claimed (`attempts = 0`), later messages fold into
+ * it and `due_at` stays put, so a hint goes out at most `DEBOUNCE_MS` after the
+ * first message it covers.
+ *
+ * A row that was claimed is never folded into: the receiver may already have
+ * its id (attempt 1 arrived, our side saw a timeout) and would drop the resend
+ * as a duplicate, so new messages there would never wake it. They start a new
+ * row, new id, which is never due before `DEBOUNCE_MS` after the chat's last
+ * claim (`claimed_at`) — one hint per window per chat even while one is in
+ * flight — nor before the chat's retrying row, so it can't overtake that row's
+ * back-off and hit a failing receiver on a second timer.
  *
  * Scope is not decided here — delivery re-reads it — but webhooks on revoked
  * or expired tokens are skipped so they don't queue rows only to drop them.
@@ -374,7 +381,12 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
                  now() + ${debounce}::interval,
                  (SELECT max(d.claimed_at) FROM app.message_webhook_events d
                   WHERE d.webhook = w.token_id AND d.chat_jid = ${hint.chatJid}
-                    AND d.claimed_at > now() - ${debounce}::interval) + ${debounce}::interval
+                    AND d.claimed_at > now() - ${debounce}::interval) + ${debounce}::interval,
+                 -- claimed_at IS NOT NULL: implied (attempts >= 1), lets the
+                 -- partial index on claims serve it.
+                 (SELECT max(r.due_at) FROM app.message_webhook_events r
+                  WHERE r.webhook = w.token_id AND r.chat_jid = ${hint.chatJid}
+                    AND r.status = 'pending' AND r.attempts >= 1 AND r.claimed_at IS NOT NULL)
                )
         FROM app.message_webhooks w
         JOIN app.instances i ON i.id = w.instance
@@ -387,7 +399,7 @@ export async function enqueueMessageHints(instanceName: string, hints: MessageHi
             OR w.chat_allowlist ? ${hint.chatJid}::text
             OR ${hint.chatJid}::text LIKE '%@lid'
             OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(w.chat_allowlist) a WHERE a LIKE '%@lid'))
-        ON CONFLICT (webhook, chat_jid) WHERE status = 'pending' DO UPDATE SET
+        ON CONFLICT (webhook, chat_jid) WHERE status = 'pending' AND attempts = 0 DO UPDATE SET
           message_count = e.message_count + excluded.message_count,
           first_message_at = least(e.first_message_at, excluded.first_message_at),
           last_message_at = greatest(e.last_message_at, excluded.last_message_at)
@@ -457,21 +469,10 @@ async function claimStillLive(e: ClaimedEvent): Promise<boolean> {
 }
 
 /**
- * Put a claimed row back in the queue for a retry after `delayMs`.
- *
- * The chat may have a new `pending` row by now (enqueue starts one while this
- * was `delivering`), and the partial unique index allows only one. Then that
- * row folds into **this** one and is `dropped` as merged — never the other way
- * round: this row's id is the `webhook-id` the receiver has already seen and
- * dedupes on, and its `attempts` is what bounds the retries. The new messages
- * wait for this row's back-off rather than letting a failing receiver be hit
- * again at the debounce pace.
- *
- * One transaction, in an order the partial unique index allows: this row is
- * locked and its claim checked first (a lost claim must not drop someone
- * else's messages), the other row dropped (fenced: still pending), and only
- * then this row set back to `pending`. An enqueue landing in between raises
- * 23505 on the last write; the next pass sees its row and merges it.
+ * Put a claimed row back in the queue for a retry after `delayMs`, id and
+ * content unchanged: the receiver may already hold this `webhook-id`, so nothing
+ * new may ride on it. Messages that arrived meanwhile have their own row (with
+ * `attempts >= 1` this one is outside the coalescing index). Fenced on the claim.
  */
 async function backToPending(
   e: ClaimedEvent,
@@ -480,59 +481,17 @@ async function backToPending(
 ): Promise<void> {
   const sql = await appDb()
   const lastError = opts.lastError === undefined ? null : clip(opts.lastError)
-  type Folded = Pick<AppMessageWebhookEvent, 'id' | 'message_count' | 'first_message_at' | 'last_message_at'>
-  for (let pass = 0; pass < 3; pass++) {
-    try {
-      const held = await sql.begin(async (tx) => {
-        const [mine] = await tx<{ id: string }[]>`
-          SELECT id FROM app.message_webhook_events
-          WHERE id = ${e.id} AND status = 'delivering'
-            AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
-          FOR UPDATE
-        `
-        if (!mine) return false
-        const [other] = await tx<Folded[]>`
-          SELECT id, message_count, first_message_at, last_message_at
-          FROM app.message_webhook_events
-          WHERE webhook = ${e.webhook} AND chat_jid = ${e.chat_jid} AND status = 'pending'
-            AND id <> ${e.id}
-          FOR UPDATE
-        `
-        let folded: Folded | undefined
-        if (other) {
-          ;[folded] = await tx<Folded[]>`
-            UPDATE app.message_webhook_events SET
-              status = 'dropped', last_error = ${`merged into ${e.id}`}
-            WHERE id = ${other.id} AND status = 'pending'
-            RETURNING id, message_count, first_message_at, last_message_at
-          `
-        }
-        await tx`
-          UPDATE app.message_webhook_events SET
-            status = 'pending',
-            due_at = now() + ${interval(delayMs)}::interval,
-            message_count = message_count + ${folded?.message_count ?? 0}::integer,
-            first_message_at = least(first_message_at, ${folded?.first_message_at ?? null}::timestamptz),
-            last_message_at = greatest(last_message_at, ${folded?.last_message_at ?? null}::timestamptz),
-            last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
-            last_error = coalesce(${lastError}::text, last_error),
-            lease_until = NULL, lease_owner = NULL
-          WHERE id = ${e.id} AND status = 'delivering'
-            AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
-        `
-        return true
-      })
-      if (!held) claimLost(e)
-      return
-    }
-    catch (error) {
-      // 23505: an enqueue started a pending row after our read — fold it next
-      // pass. 40P01: a claim reclaiming both rows locked them in the other
-      // order; ours was the one rolled back, so simply try again.
-      const deadlock = (error as { code?: unknown })?.code === '40P01'
-      if ((!isUniqueViolation(error) && !deadlock) || pass === 2) throw error
-    }
-  }
+  const result = await sql`
+    UPDATE app.message_webhook_events SET
+      status = 'pending',
+      due_at = now() + ${interval(delayMs)}::interval,
+      last_status = coalesce(${opts.lastStatus ?? null}::integer, last_status),
+      last_error = coalesce(${lastError}::text, last_error),
+      lease_until = NULL, lease_owner = NULL
+    WHERE id = ${e.id} AND status = 'delivering'
+      AND lease_owner = ${e.lease_owner} AND attempts = ${e.attempts}
+  `
+  if (result.count === 0) claimLost(e)
 }
 
 async function recordAttempt(
