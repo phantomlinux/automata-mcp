@@ -363,7 +363,9 @@ export async function provisionWhatsappInstance(
 let webhookUrlWarned = false
 
 /**
- * Subscribe this connection's Evolution instance to `CONNECTION_UPDATE`.
+ * Subscribe this connection's Evolution instance to `CONNECTION_UPDATE`, and
+ * to `MESSAGES_UPSERT` while it has an outbound message webhook on (#381) —
+ * re-run when one is saved or deleted, so the set follows the configuration.
  *
  * Per-instance rather than global, for two separate reasons:
  *
@@ -404,6 +406,20 @@ export async function registerConnectionWebhook(instance: AppInstance): Promise<
   const creds = credentialsForInstance(instance)
   if (!creds) return
 
+  // `MESSAGES_UPSERT` only while a connector token on this connection has an
+  // outbound message webhook on (#381): otherwise every message the account
+  // receives would be delivered here for nothing. A failed read keeps the
+  // connection events alone — alerts must not depend on it — and the hourly
+  // re-registration tries again. Never `MESSAGES_SET`: history import at
+  // pairing is not news.
+  const events = ['CONNECTION_UPDATE']
+  try {
+    if (await instanceHasMessageWebhook(instance.id)) events.push('MESSAGES_UPSERT')
+  }
+  catch (error) {
+    console.error(`[instances] could not read message webhooks for ${instance.id}; registering connection events only:`, error)
+  }
+
   const evolution = createEvolutionClient(creds)
 
   await evolution(`/webhook/set/${encodeURIComponent(instance.name)}`, {
@@ -419,9 +435,9 @@ export async function registerConnectionWebhook(instance: AppInstance): Promise<
         // One URL for every event, not one path per event.
         byEvents: false,
         base64: false,
-        // Only this one. `MESSAGES_UPSERT` would deliver every message this
-        // account receives to an endpoint that has no use for them.
-        events: ['CONNECTION_UPDATE'],
+        // Our own URL either way — a customer's webhook URL is never handed
+        // to Evolution; message-webhooks.ts delivers to it.
+        events,
       },
     },
   })

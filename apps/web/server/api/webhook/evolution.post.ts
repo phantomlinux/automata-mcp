@@ -8,9 +8,19 @@ import type { AppInstance } from '~~/server/utils/app-db'
  *   dev  http://host.docker.internal:3000/api/webhook/evolution
  *   prod https://<app>/api/webhook/evolution
  *
- * One job: notice that a connection's state may have changed and hand it to
- * `evaluateConnectionHealth`. Nothing else is dispatched — a `MESSAGES_UPSERT`
- * or a `QRCODE_UPDATED` delivery is acked and dropped.
+ * Two jobs:
+ *
+ * - `connection.update`: notice that a connection's state may have changed and
+ *   hand it to `evaluateConnectionHealth`.
+ * - `messages.upsert`: queue "new messages in this chat" hints for the
+ *   connection's outbound message webhooks (#381, message-webhooks.ts).
+ *   Registered only on connections that have one (`registerConnectionWebhook`).
+ *   Only which chat and when are read — never content, pushName or ids — and
+ *   none of it rides our own webhook: the receiver's agent reads through
+ *   read-messages, and every delivery re-checks the token it belongs to.
+ *
+ * Nothing else is dispatched — `messages.set` (history import at pairing, not
+ * news) or a `QRCODE_UPDATED` delivery is acked and dropped.
  *
  * **The payload is a hint, never a fact.** Its `state` is not read. Evolution v2
  * does not sign deliveries, the global webhook sends no headers whatsoever, and
@@ -56,6 +66,24 @@ export default defineEventHandler(async (event) => {
   }
 
   const payload = await readBody<{ event?: string, instance?: string }>(event)
+
+  // New messages: queue hints, ack. Undefined for every other event. Names an
+  // instance by the payload's word only — enqueue matches it against
+  // WhatsApp rows that have a webhook on, so a forged or foreign name queues
+  // nothing, and a forged chat at worst wakes an agent to read a chat its
+  // token reaches anyway. Neither call throws.
+  let messages: ReturnType<typeof extractMessageHints>
+  try {
+    messages = extractMessageHints(payload, Date.now())
+  }
+  catch (error) {
+    console.error('[webhook] could not read a messages delivery:', error)
+    return { ok: true }
+  }
+  if (messages) {
+    await enqueueMessageHints(messages.instance, messages.hints)
+    return { ok: true }
+  }
 
   // Evolution emits the dotted form; the underscored spelling is what its own
   // config flags use, so accept both rather than depend on which one arrives.
