@@ -117,6 +117,11 @@ function headerToSubmit(): { name: string, value: string } | null | undefined {
   return undefined
 }
 
+/** Mirrors the server's rule: a stored header value never follows a URL change. */
+const headerNeedsReentry = computed(() =>
+  Boolean(webhook.value?.authHeaderSet) && url.value.trim() !== webhook.value?.url
+  && !removeHeader.value && !headerValue.value)
+
 async function save(rotateSecret = false) {
   if (!props.tokenId) return
   const tokenId = props.tokenId
@@ -234,6 +239,9 @@ function close() {
               <p class="text-xs text-muted-foreground">
                 Optional. Leave the value empty to keep the stored header; to
                 rename it, enter the value again.
+                <template v-if="headerNeedsReentry">
+                  <br><span class="text-destructive">The URL changed: enter the header value again (it is only ever sent to the URL it was entered for), or remove the header.</span>
+                </template>
               </p>
               <Button
                 v-if="webhook?.authHeaderSet"
@@ -400,7 +408,7 @@ function close() {
         <Button variant="ghost" @click="close">
           Close
         </Button>
-        <Button v-if="canManage && !failed" :disabled="saving || loading" @click="save()">
+        <Button v-if="canManage && !failed" :disabled="saving || loading || headerNeedsReentry" @click="save()">
           {{ saving ? 'Saving…' : webhook ? 'Save' : 'Create webhook' }}
         </Button>
       </DialogFooter>

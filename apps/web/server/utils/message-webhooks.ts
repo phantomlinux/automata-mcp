@@ -171,8 +171,11 @@ function validHeader(header: { name: string, value: string }): { name: string, v
   const value = header.value
   if (!value) invalid('Auth header: the value is empty.')
   if (value.length > MAX_HEADER_VALUE) invalid(`Auth header: the value is longer than ${MAX_HEADER_VALUE} characters.`)
-  // CR/LF would split the request; NUL is refused by node:http anyway.
-  if (/[\r\n\0]/.test(value)) invalid('Auth header: the value may not contain line breaks.')
+  // Exactly what node:http accepts in a header value (tab, visible ASCII, space,
+  // Latin-1). Anything else would pass here and then throw inside every delivery.
+  if (/[^\t\x20-\x7E\x80-\xFF]/.test(value)) {
+    invalid('Auth header: the value may contain only printable characters, without line breaks.')
+  }
   return { name, value }
 }
 
@@ -229,6 +232,16 @@ export async function upsertMessageWebhook(
 
   const url = await validUrl(input.url)
   const header = input.authHeader ? validHeader(input.authHeader) : input.authHeader
+  // A stored header value goes only to the URL it was entered for: moving the
+  // webhook elsewhere without re-entering it would hand the old receiver's
+  // credential to whoever runs the new one — possibly a co-manager who could
+  // never read that value.
+  if (header === undefined) {
+    const existing = await getMessageWebhook(token.id)
+    if (existing && existing.auth_header_value !== '' && existing.url !== url) {
+      invalid('Auth header: enter the header value again when changing the URL, or remove the header.')
+    }
+  }
   const allowlist = input.chatAllowlist ? validAllowlist(input.chatAllowlist) : input.chatAllowlist
   const secret = mintSigningSecret()
 
@@ -564,7 +577,13 @@ async function postPinned(rawUrl: string, headers: Record<string, string>, body:
     })
     req.on('error', failed)
     req.end(body)
-  })
+  }).catch((error: Error) => ({
+    // node:http validates headers synchronously, inside the executor above. A
+    // row saved before validHeader learnt its current rule must still close as
+    // a readable failure, not loop on lease expiry.
+    kind: 'refused' as const,
+    error: `the request could not be built (${(error as NodeJS.ErrnoException).code ?? error.message})`,
+  }))
 }
 
 /** Deliver one claimed row and close it. Throws only when it could not even close it. */
@@ -643,7 +662,7 @@ async function deliverEvent(owner: string, e: AppMessageWebhookEvent): Promise<v
       // The address now resolves somewhere the guard refuses. Not retried:
       // the owner has to change the URL (or their DNS).
       await recordAttempt(e, { error: outcome.error, durationMs })
-      log(`${what} failed: the receiver's address was refused`)
+      log(`${what} failed: ${outcome.error}`)
       await finish(owner, e.id, { status: 'failed', lastError: outcome.error })
       return
     case 'network':
