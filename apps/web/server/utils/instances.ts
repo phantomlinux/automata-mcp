@@ -407,17 +407,23 @@ export async function registerConnectionWebhook(instance: AppInstance): Promise<
   if (!creds) return
 
   // `MESSAGES_UPSERT` only while a connector token on this connection has an
-  // outbound message webhook on (#381): otherwise every message the account
-  // receives would be delivered here for nothing. A failed read keeps the
-  // connection events alone — alerts must not depend on it — and the hourly
-  // re-registration tries again. Never `MESSAGES_SET`: history import at
-  // pairing is not news.
+  // outbound message webhook on (#381) and NUXT_WEBHOOK_SECRET is set (the
+  // route refuses hints without it): otherwise every message the account
+  // receives would be delivered here for nothing. Never `MESSAGES_SET`:
+  // history import at pairing is not news.
   const events = ['CONNECTION_UPDATE']
-  try {
-    if (await instanceHasMessageWebhook(instance.id)) events.push('MESSAGES_UPSERT')
-  }
-  catch (error) {
-    console.error(`[instances] could not read message webhooks for ${instance.id}; registering connection events only:`, error)
+  if (messageWebhooksAvailable()) {
+    try {
+      if (await instanceHasMessageWebhook(instance.id)) events.push('MESSAGES_UPSERT')
+    }
+    catch (error) {
+      // Don't register: a guess would drop MESSAGES_UPSERT from a connection
+      // that has a webhook on. Evolution keeps its current set (alerts
+      // included) until the next attempt; callers catch, the hourly task
+      // swallows quietly, hence the log here.
+      console.error(`[instances] could not read message webhooks for ${instance.id}; registration left as it was:`, error)
+      throw error
+    }
   }
 
   const evolution = createEvolutionClient(creds)

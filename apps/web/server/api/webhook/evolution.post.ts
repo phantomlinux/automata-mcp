@@ -14,7 +14,9 @@ import type { AppInstance } from '~~/server/utils/app-db'
  *   hand it to `evaluateConnectionHealth`.
  * - `messages.upsert`: queue "new messages in this chat" hints for the
  *   connection's outbound message webhooks (#381, message-webhooks.ts).
- *   Registered only on connections that have one (`registerConnectionWebhook`).
+ *   Registered only on connections that have one (`registerConnectionWebhook`),
+ *   and only with NUXT_WEBHOOK_SECRET set — without it a delivery is acked
+ *   and dropped, since anyone could post one.
  *   Only which chat and when are read — never content, pushName or ids — and
  *   none of it rides our own webhook: the receiver's agent reads through
  *   read-messages, and every delivery re-checks the token it belongs to.
@@ -30,7 +32,8 @@ import type { AppInstance } from '~~/server/utils/app-db'
  * state read from Evolution with that instance's own credentials. A forged
  * delivery costs one rate-limited round-trip and can never produce an email.
  *
- * The shared-secret check below is real but optional, and the reason is
+ * The shared-secret check below is real but optional for connection events
+ * (message hints require it, above), and the reason is
  * historical: only Evolution's **per-instance** webhook sends custom headers,
  * and until `registerConnectionWebhook()` existed this deployment configured
  * only the global one, so setting NUXT_WEBHOOK_SECRET silently 401'd every
@@ -67,11 +70,10 @@ export default defineEventHandler(async (event) => {
 
   const payload = await readBody<{ event?: string, instance?: string }>(event)
 
-  // New messages: queue hints, ack. Undefined for every other event. Names an
-  // instance by the payload's word only — enqueue matches it against
-  // WhatsApp rows that have a webhook on, so a forged or foreign name queues
-  // nothing, and a forged chat at worst wakes an agent to read a chat its
-  // token reaches anyway. Neither call throws.
+  // New messages: queue hints, ack. Undefined for every other event. Reached
+  // only past the secret check above; the instance name is still matched
+  // against WhatsApp rows that have a webhook on, so a foreign name queues
+  // nothing. Neither call throws.
   let messages: ReturnType<typeof extractMessageHints>
   try {
     messages = extractMessageHints(payload, Date.now())
@@ -81,6 +83,9 @@ export default defineEventHandler(async (event) => {
     return { ok: true }
   }
   if (messages) {
+    // No secret = this route is unauthenticated, so message hints are refused
+    // (fail closed, message-webhooks.ts); acked so Evolution doesn't retry.
+    if (!messageWebhooksAvailable()) return { ok: true }
     // Bounded: Evolution delivers its events one after another, so a stuck app
     // DB holding this call open would stall every later event, connection
     // updates included. Past the deadline the hint is lost — Evolution would

@@ -11,6 +11,8 @@ export default defineEventHandler(async (event) => {
 
   const row = await getMessageWebhook(token.id)
   return {
+    // False = NUXT_WEBHOOK_SECRET unset: nothing can be turned on or delivered.
+    available: messageWebhooksAvailable(),
     webhook: row ? toPublicWebhook(row) : null,
     recent: row ? await listMessageWebhookEvents(token.id, 50) : [],
   }

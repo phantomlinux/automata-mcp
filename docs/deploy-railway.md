@@ -212,6 +212,8 @@ attaches it as `x-webhook-secret`; per-instance webhooks are the only ones
 Evolution sends custom headers on. That is also why `WEBHOOK_GLOBAL_ENABLED` is
 off above — the global webhook sends none, so with a secret set every global
 delivery would 401, which Evolution treats as non-retryable and drops.
+[Message webhooks](webhooks.md#requires-nuxt_webhook_secret) can't be turned on
+without it.
 
 **Keep the web service at one replica.** The five-minute connection sweep runs
 in-process, so a second replica means a second sweep and duplicate alert emails.

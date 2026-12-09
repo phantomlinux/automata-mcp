@@ -6,10 +6,39 @@ The notice says *which chat*, *how many* and *since when* — never what anyone
 wrote. Whatever it wakes (an agent, a workflow) reads the messages itself,
 through `read-messages`, with the same token.
 
-WhatsApp only for now. No setting turns the feature on for a deployment; it needs
-the per-connection Evolution webhook (`NUXT_WEBHOOK_URL`, see
-[Connection alerts](alerts.md)), since that is how new messages reach Automata in
-the first place.
+WhatsApp only for now. It needs the per-connection Evolution webhook
+(`NUXT_WEBHOOK_URL`, see [Connection alerts](alerts.md)), since that is how new
+messages reach Automata in the first place, **and `NUXT_WEBHOOK_SECRET`** — see
+below.
+
+## Requires `NUXT_WEBHOOK_SECRET`
+
+`NUXT_WEBHOOK_SECRET` is the shared secret Automata registers on each
+connection's Evolution webhook and Evolution sends back as `x-webhook-secret` on
+every delivery to `/api/webhook/evolution` (the same one connection alerts use;
+see [Connection alerts](alerts.md)). Evolution doesn't sign its deliveries, so
+without it that route is unauthenticated, and anyone who knows it and a
+connection's instance name could make Automata queue notices. Connection alerts
+survive that (they re-read live state); message notices would not, so they
+**fail closed** without the secret:
+
+- **Turning a webhook on is refused** — creating one, or saving with
+  **Enabled** — with 409 *"Message webhooks need NUXT_WEBHOOK_SECRET on this
+  server. Ask the operator to set it."* Saving one switched off still works, as
+  do deleting and rotating its secret. The dialog shows the same warning and
+  keeps **Enabled** off.
+- **Evolution is not subscribed to new messages** (`MESSAGES_UPSERT`) on any
+  connection; a `messages.upsert` that arrives anyway is acknowledged and
+  dropped, nothing queued.
+- **Nothing is delivered.** Notices already queued (from before the secret was
+  removed) are **held**, not sent and not dropped at once, so setting the secret
+  at the next deploy loses nothing. A notice held more than **24 hours** is
+  dropped with `held 24 h without NUXT_WEBHOOK_SECRET` — by then it is stale
+  (messages stamped over 24 h ago aren't notified in the first place).
+
+Once the secret is set (and the web service restarted), held notices go out,
+and saving a webhook — or the hourly re-registration — subscribes Evolution
+again.
 
 ## Why a hint, and why per token
 
@@ -93,8 +122,12 @@ curl -X DELETE https://automata.example.com/api/tokens/<token id>/webhook \
   -H 'Cookie: automata_session=<session cookie>'
 ```
 
+`GET` also answers `available`: `false` = the server has no
+`NUXT_WEBHOOK_SECRET`, so nothing can be turned on.
+
 Refusals: 403 for someone who doesn't manage the connection, 404 for a token
-they can't see, 422 for a revoked token, a pending request, a non-WhatsApp
+they can't see, 409 for turning a webhook on without `NUXT_WEBHOOK_SECRET`,
+422 for a revoked token, a pending request, a non-WhatsApp
 connection, a refused address, a bad header name (`Content-Type`, `Host`,
 `webhook-*`, `User-Agent` and hop-by-hop headers are ours) or a malformed chat id.
 
@@ -252,23 +285,28 @@ again with the same `webhook-id` and the same content. Deduplicate on it.
 
 Automata's own per-connection Evolution webhook (the one alerts use) gains
 `MESSAGES_UPSERT` **only while some token on that connection has an enabled
-webhook** — otherwise every message the account receives would be posted to
-Automata for nothing. Saving or deleting a webhook re-registers at once; the
-hourly re-registration heals anything missed. `MESSAGES_SET` is never
-subscribed. The customer's URL is never given to Evolution: Evolution posts to
-Automata, Automata posts to the receiver.
+webhook and `NUXT_WEBHOOK_SECRET` is set** — otherwise every message the
+account receives would be posted to Automata for nothing. Saving or deleting a
+webhook re-registers at once; the hourly re-registration heals anything missed.
+If Automata can't read whether a connection has a webhook (database trouble),
+it leaves that connection's registration as it was and logs, rather than
+dropping `MESSAGES_UPSERT` on a guess. `MESSAGES_SET` is never subscribed. The
+customer's URL is never given to Evolution: Evolution posts to Automata,
+Automata posts to the receiver.
 
-Evolution doesn't sign its deliveries, so **set `NUXT_WEBHOOK_SECRET`**.
-Without it, anyone who knows `/api/webhook/evolution` can make Automata queue
-notices for a connection — still only "look at this chat", still only for chats
-the token reaches, but a nuisance to the receiver.
+The secret is what keeps strangers from queueing notices through
+`/api/webhook/evolution` (see "Requires `NUXT_WEBHOOK_SECRET`"). With it set, a
+delivery must carry it; the instance name is still matched against connections
+that have a webhook on, and every notice is still only "look at this chat", for
+chats the token reaches.
 
 ## Delivery log
 
 The **Webhook** dialog lists the 50 newest notices: when, which chat, how many
 messages, status (`pending`, `delivering`, `delivered`, `failed`, `dropped`),
 attempts, the last HTTP status and error. A `dropped` notice says why (token
-revoked, chat out of scope, webhook off, …).
+revoked, chat out of scope, webhook off, held 24 h without
+`NUXT_WEBHOOK_SECRET`, …).
 
 Operators can read the tables directly:
 

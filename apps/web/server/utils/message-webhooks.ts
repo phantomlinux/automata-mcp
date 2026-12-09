@@ -51,6 +51,10 @@ import {
  * (as send-image.ts does), never redirected, one deadline over the whole
  * exchange, response body read and thrown away up to a cap.
  *
+ * **Requires `NUXT_WEBHOOK_SECRET`, failing closed** (`messageWebhooksAvailable`):
+ * without it nothing is enabled, subscribed, queued or delivered; rows already
+ * queued are held, then dropped after 24 h.
+ *
  * Logs name event, webhook (= token) and chat ids only: never the URL, a
  * header value, the signing secret or anything from a message.
  */
@@ -93,6 +97,28 @@ const interval = (ms: number) => `${ms} milliseconds`
 const clip = (text: string) => text.length > MAX_ERROR ? `${text.slice(0, MAX_ERROR - 1)}…` : text
 const log = (message: string, error?: unknown) =>
   error === undefined ? console.warn(`[message-webhooks] ${message}`) : console.error(`[message-webhooks] ${message}`, error)
+
+// ── availability ───────────────────────────────────────────────────────────
+
+/** Shown by the 409 on enable and by the dialog's warning. */
+export const WEBHOOK_SECRET_REQUIRED_MESSAGE
+  = 'Message webhooks need NUXT_WEBHOOK_SECRET on this server. Ask the operator to set it.'
+/** Pending rows held this long without the secret are dropped. */
+const HELD_EXPIRY = '24 hours'
+const HELD_EXPIRY_ERROR = 'held 24 h without NUXT_WEBHOOK_SECRET'
+/** Expiry pass at most this often per process. */
+const HELD_EXPIRY_EVERY_MS = 60_000
+
+/**
+ * Message webhooks run only with `NUXT_WEBHOOK_SECRET` set: without it
+ * /api/webhook/evolution is unauthenticated, and anyone knowing an instance
+ * name could queue hints that wake a customer's agent. Connection events stay
+ * survivable without it (payload = hint, live read decides); these don't.
+ * Same accessor the route's check reads.
+ */
+export function messageWebhooksAvailable(): boolean {
+  return Boolean(useRuntimeConfig().webhookSecret)
+}
 
 // ── configuration ──────────────────────────────────────────────────────────
 
@@ -240,6 +266,14 @@ export async function upsertMessageWebhook(
   }
   if (kind !== 'whatsapp') invalid('Message webhooks are available for WhatsApp connections only.')
 
+  const needsExisting = input.enabled === undefined || input.authHeader === undefined
+  const existing = needsExisting ? await getMessageWebhook(token.id) : undefined
+  // Fail closed: nothing turns on without the secret. Absent `enabled` keeps
+  // the stored switch (rotation stays possible), or turns a new one on.
+  if ((input.enabled ?? !existing) && !messageWebhooksAvailable()) {
+    throw createError({ statusCode: 409, statusMessage: WEBHOOK_SECRET_REQUIRED_MESSAGE })
+  }
+
   const url = await validUrl(input.url)
   const header = input.authHeader ? validHeader(input.authHeader) : input.authHeader
   // A stored header value goes only to the URL it was entered for: moving the
@@ -247,7 +281,6 @@ export async function upsertMessageWebhook(
   // credential to whoever runs the new one — possibly a co-manager who could
   // never read that value.
   if (header === undefined) {
-    const existing = await getMessageWebhook(token.id)
     if (existing && existing.auth_header_value !== '' && existing.url !== url) {
       invalid('Auth header: enter the header value again when changing the URL, or remove the header.')
     }
@@ -305,8 +338,8 @@ export async function deleteMessageWebhook(tokenId: string): Promise<boolean> {
 
 /**
  * Whether any webhook on this connection is on and belongs to a token that
- * may still answer — what decides `MESSAGES_UPSERT` in
- * `registerConnectionWebhook`. Throws on a read failure.
+ * may still answer — with `messageWebhooksAvailable()`, what decides
+ * `MESSAGES_UPSERT` in `registerConnectionWebhook`. Throws on a read failure.
  */
 export async function instanceHasMessageWebhook(instanceId: string, db?: Db): Promise<boolean> {
   const sql = db ?? await appDb()
@@ -357,9 +390,10 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
  * or expired tokens are skipped so they don't queue rows only to drop them.
  *
  * Never throws: Evolution gets its 200 whatever happens. Returns rows touched.
+ * Without the secret queues nothing (the route is then unauthenticated).
  */
 export async function enqueueMessageHints(instanceName: string, hints: MessageHint[]): Promise<number> {
-  if (hints.length === 0) return 0
+  if (hints.length === 0 || !messageWebhooksAvailable()) return 0
   let touched = 0
   let sql: Awaited<ReturnType<typeof appDb>>
   try {
@@ -853,8 +887,41 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
   })
 }
 
-/** One pass: claim due rows and deliver them. Returns rows claimed. */
+let heldExpiredAt = 0
+
+/**
+ * Without the secret: drop rows held past `HELD_EXPIRY`, one UPDATE, at most
+ * once a minute per process. Held rather than dropped at once, so a secret set
+ * at the next deploy loses nothing; a day bounds it, since a hint that old is
+ * stale anyway (the extractor refuses payloads > 24 h old). Also takes rows a
+ * previous process left `delivering` — nothing reclaims them while unavailable.
+ * Rides `message_webhook_events_due` (pending/delivering only). Returns rows dropped.
+ */
+export async function expireHeldMessageWebhookEvents(): Promise<number> {
+  const now = Date.now()
+  if (now - heldExpiredAt < HELD_EXPIRY_EVERY_MS) return 0
+  heldExpiredAt = now
+  const sql = await appDb()
+  const result = await sql`
+    UPDATE app.message_webhook_events SET
+      status = 'dropped', last_error = ${HELD_EXPIRY_ERROR},
+      lease_until = NULL, lease_owner = NULL
+    WHERE (status = 'pending' OR (status = 'delivering' AND lease_until < now()))
+      AND created < now() - ${HELD_EXPIRY}::interval
+  `
+  if (result.count > 0) log(`dropped ${result.count} event(s) held 24 h without NUXT_WEBHOOK_SECRET`)
+  return result.count
+}
+
+/**
+ * One pass: claim due rows and deliver them. Returns rows claimed. Without
+ * the secret nothing is claimed or sent; held rows only expire.
+ */
 export async function runMessageWebhookWorker(limit = CLAIM_LIMIT): Promise<number> {
+  if (!messageWebhooksAvailable()) {
+    await expireHeldMessageWebhookEvents()
+    return 0
+  }
   const claimed = await claimMessageWebhookEvents(limit)
   if (claimed.length === 0) return 0
   // Armed as the claim returns, i.e. just after its lease began.

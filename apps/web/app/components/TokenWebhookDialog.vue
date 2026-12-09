@@ -43,6 +43,10 @@ const webhook = ref<WebhookView | null>(null)
 const recent = ref<DeliveryView[]>([])
 const loading = ref(false)
 const failed = ref(false)
+/** False = NUXT_WEBHOOK_SECRET unset: the server refuses to turn one on. */
+const available = ref(true)
+/** = the server's 409 text (WEBHOOK_SECRET_REQUIRED_MESSAGE). */
+const secretRequired = 'Message webhooks need NUXT_WEBHOOK_SECRET on this server. Ask the operator to set it.'
 /** Shown once: only in the answer that minted it. */
 const signingSecret = ref<string | null>(null)
 
@@ -65,7 +69,8 @@ function fillForm(w: WebhookView | null) {
   headerValue.value = ''
   removeHeader.value = false
   allowlistText.value = (w?.chatAllowlist ?? []).join('\n')
-  enabled.value = w?.enabled ?? true
+  // Unavailable: saves go out as off, the only kind the server accepts.
+  enabled.value = available.value && (w?.enabled ?? true)
 }
 
 async function load() {
@@ -74,10 +79,11 @@ async function load() {
   loading.value = true
   failed.value = false
   try {
-    const result = await $fetch<{ webhook: WebhookView | null, recent: DeliveryView[] }>(
+    const result = await $fetch<{ available: boolean, webhook: WebhookView | null, recent: DeliveryView[] }>(
       `/api/tokens/${props.tokenId}/webhook`,
     )
     if (mine !== generation) return
+    available.value = result.available
     webhook.value = result.webhook
     recent.value = result.recent
     fillForm(result.webhook)
@@ -96,6 +102,7 @@ watch(() => [props.open, props.tokenId] as const, ([open]) => {
   recent.value = []
   signingSecret.value = null
   failed.value = false
+  available.value = true
   fillForm(null)
   if (open) load()
 }, { immediate: true })
@@ -199,6 +206,15 @@ function close() {
         </p>
 
         <template v-else>
+          <NoticeCard v-if="!available" title="Message webhooks are off on this server">
+            <template #description>
+              <p class="text-sm text-muted-foreground">
+                {{ secretRequired }} Until then nothing is delivered, and
+                notices already queued are dropped after 24 hours.
+              </p>
+            </template>
+          </NoticeCard>
+
           <!-- Shown once, from the answer that minted it. -->
           <div v-if="signingSecret" class="space-y-2 rounded-md border p-4">
             <p class="text-sm font-medium">
@@ -273,10 +289,12 @@ function close() {
               <Checkbox
                 id="webhook-enabled"
                 :model-value="enabled"
+                :disabled="!available"
                 @update:model-value="value => enabled = value === true"
               />
               <Label for="webhook-enabled" class="font-normal">
                 Enabled
+                <span v-if="!available" class="text-muted-foreground">(needs NUXT_WEBHOOK_SECRET)</span>
               </Label>
             </div>
           </div>
