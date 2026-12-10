@@ -2,6 +2,7 @@ import type { AppMcpToken, Db } from './app-db'
 import type { McpScope } from './mcp-scope'
 import type { ExpiryPreset, ScopeInput } from './scope-schema'
 import type { PublicTokenClient } from './mcp-clients'
+import { rotateWebhookSecretIn } from './message-webhooks'
 
 /**
  * MCP token CRUD.
@@ -211,8 +212,19 @@ export async function createToken(input: CreateTokenInput, db?: Db): Promise<{ t
  * well: it is the row's audit trail, not the secret's.
  *
  * The plaintext is returned here and nowhere else, exactly as at creation.
+ *
+ * **The token's message webhook gets a new signing secret in the same
+ * transaction** (owner decision, docs/webhooks.md "Token rotation"): a leak
+ * response covers both credentials. The webhook keeps delivering, signed with
+ * the new secret. The new secret is returned only with `revealWebhookSecret`
+ * (the caller manages the connection) — the holder never sees a webhook's
+ * secret, at creation or here; they get `webhookSecretRotated` and a manager
+ * issues one they can read.
  */
-export async function rotateToken(token: AppMcpToken): Promise<{ token: string, record: PublicToken }> {
+export async function rotateToken(
+  token: AppMcpToken,
+  opts: { revealWebhookSecret?: boolean } = {},
+): Promise<{ token: string, record: PublicToken, webhookSecretRotated?: true, webhookSigningSecret?: string }> {
   if (isPendingRequest(token) && !token.revoked) {
     throw createError({
       statusCode: 422,
@@ -234,8 +246,22 @@ export async function rotateToken(token: AppMcpToken): Promise<{ token: string, 
   }
 
   const { token: plaintext, hash } = mintMcpToken()
-  const record = await updateRow<AppMcpToken>('mcp_tokens', token.id, { token_hash: hash, secret_issued: true })
-  return { token: plaintext, record: toPublicToken(record) }
+  const sql = await appDb()
+  const { record, webhookSecret } = await sql.begin(async (tx) => {
+    const [row] = await tx<AppMcpToken[]>`
+      UPDATE app.mcp_tokens SET token_hash = ${hash}, secret_issued = true, updated = now()
+      WHERE id = ${token.id}
+      RETURNING *
+    `
+    if (!row) throw createError({ statusCode: 404, statusMessage: 'Not found' })
+    return { record: row, webhookSecret: await rotateWebhookSecretIn(tx, token.id) }
+  })
+  return {
+    token: plaintext,
+    record: toPublicToken(record),
+    ...(webhookSecret ? { webhookSecretRotated: true as const } : {}),
+    ...(webhookSecret && opts.revealWebhookSecret ? { webhookSigningSecret: webhookSecret } : {}),
+  }
 }
 
 export async function updateTokenScope(
