@@ -20,7 +20,7 @@
     "test:telegram-search": "node --test apps/web/test/telegram-search.test.mjs",
     "test:interactive": "node --test apps/web/test/whatsapp-interactive.test.mjs",
     "test:jid": "node --test apps/web/test/chat-jid.test.mjs",
-    "test:webhooks": "node --test apps/web/test/message-webhooks.test.mjs",
+    "test:webhooks": "node --test apps/web/test/message-webhooks.test.mjs apps/web/test/message-webhook-wake.test.mjs",
     "test:webhooks-db": "node --test apps/web/test/message-webhooks-db.test.mjs",
     "bridge:dev": "pnpm --filter telegram-bridge dev",
     "bridge:typecheck": "pnpm --filter telegram-bridge typecheck",

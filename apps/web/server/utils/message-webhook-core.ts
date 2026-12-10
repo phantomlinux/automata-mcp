@@ -1,6 +1,7 @@
 /**
  * The pure half of outbound message webhooks (#381, docs/plans/message-webhooks.md):
- * hint extraction, signing, retry arithmetic, allowlist and header checks. Only
+ * hint extraction, wake-mode matching, signing, retry arithmetic, allowlist and
+ * header checks. Only
  * node:crypto is imported, so `pnpm test:webhooks` loads it in plain Node;
  * message-webhooks.ts holds the I/O. A hint says *that* a chat has news, never
  * *what* — the woken agent reads through read-messages, where scope is decided.
@@ -120,11 +121,30 @@ function isControl(item: Rec): boolean {
 }
 
 /**
- * The chats an Evolution `messages.upsert` says have news, one hint per chat;
- * `undefined` for other events (`messages.set` is history import, not news).
- * Payload = hint: content, pushName, ids and remoteJidAlt are never read.
+ * One message of a `messages.upsert` that passed the ingress filters, as held
+ * **in memory only** while the delivery is handled: `text` and `mentioned`
+ * exist so wake mode can decide, and are never stored, logged or sent.
  */
-export function extractMessageHints(payload: unknown, nowMs: number): { instance: string, hints: MessageHint[] } | undefined {
+export interface MessageItem {
+  chatJid: string
+  /** ms since epoch, clamped to now. */
+  at: number
+  fromMe: boolean
+  /** `key.id`, to tell this app's own sends apart; absent if malformed. */
+  id?: string
+  text?: string
+  /** `contextInfo.mentionedJid`, bare (`digits@server`). */
+  mentioned: string[]
+}
+
+/**
+ * The messages of an Evolution `messages.upsert` that may count, `fromMe` ones
+ * included (wake mode decides about those); `undefined` for other events
+ * (`messages.set` is history import, not news). Content, mentions and `key.id`
+ * are read into the items for the trigger decision only; pushName and
+ * remoteJidAlt never.
+ */
+export function extractMessageItems(payload: unknown, nowMs: number): { instance: string, items: MessageItem[] } | undefined {
   if (!isRecord(payload)) return undefined
   // Same normalisation as api/webhook/evolution.post.ts: dotted or underscored.
   const event = String(payload.event ?? '').toLowerCase().replace(/_/g, '.')
@@ -132,14 +152,11 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
   const instance = typeof payload.instance === 'string' ? payload.instance.trim() : ''
   if (!instance) return undefined
 
-  const items = (Array.isArray(payload.data) ? payload.data : [payload.data]).slice(0, MAX_ITEMS)
-  const byChat = new Map<string, { first: number, last: number, count: number }>()
-  for (const item of items) {
+  const raw = (Array.isArray(payload.data) ? payload.data : [payload.data]).slice(0, MAX_ITEMS)
+  const items: MessageItem[] = []
+  for (const item of raw) {
     if (!isRecord(item) || !isRecord(item.key)) continue
     const key = item.key
-    // The account's own sends: nothing new to read, and an agent replying
-    // would wake itself.
-    if (key.fromMe === true) continue
     const jid = key.remoteJid
     if (!isHintChatJid(jid)) continue
     // Outside the shapes already; kept so loosening them can't let these in.
@@ -154,14 +171,33 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
     const at = seconds === undefined ? nowMs : Math.min(seconds * 1000, nowMs)
     if (at < nowMs - STALE_MS) continue
 
-    const seen = byChat.get(jid)
+    items.push({
+      chatJid: jid,
+      at,
+      fromMe: key.fromMe === true,
+      ...(typeof key.id === 'string' && key.id ? { id: key.id } : {}),
+      ...textAndMentions(item),
+    })
+  }
+  return { instance, items }
+}
+
+/** `all` mode's rule: everything but the account's own sends (an agent replying would wake itself). */
+export const ALL_MODE_ACCEPTS = (item: MessageItem): boolean => !item.fromMe
+
+/** One hint per chat over the items `accepts` takes; `count` = how many it took. */
+export function hintsFrom(items: readonly MessageItem[], accepts: (item: MessageItem) => boolean): MessageHint[] {
+  const byChat = new Map<string, { first: number, last: number, count: number }>()
+  for (const item of items) {
+    if (!accepts(item)) continue
+    const seen = byChat.get(item.chatJid)
     if (!seen) {
-      byChat.set(jid, { first: at, last: at, count: 1 })
+      byChat.set(item.chatJid, { first: item.at, last: item.at, count: 1 })
       continue
     }
     seen.count += 1
-    seen.first = Math.min(seen.first, at)
-    seen.last = Math.max(seen.last, at)
+    seen.first = Math.min(seen.first, item.at)
+    seen.last = Math.max(seen.last, item.at)
   }
 
   const hints: MessageHint[] = []
@@ -173,7 +209,175 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
       count: s.count,
     })
   }
-  return { instance, hints }
+  return hints
+}
+
+/**
+ * `all` mode end to end: the chats an Evolution `messages.upsert` says have
+ * news, one hint per chat, the account's own sends skipped.
+ */
+export function extractMessageHints(payload: unknown, nowMs: number): { instance: string, hints: MessageHint[] } | undefined {
+  const extracted = extractMessageItems(payload, nowMs)
+  if (!extracted) return undefined
+  return { instance: extracted.instance, hints: hintsFrom(extracted.items, ALL_MODE_ACCEPTS) }
+}
+
+// ── wake mode ──────────────────────────────────────────────────────────────
+
+export type TriggerMode = 'all' | 'wake'
+export const TRIGGER_MODES: readonly TriggerMode[] = ['all', 'wake']
+
+/** A webhook's trigger settings. In `all` mode the other two are kept but unused. */
+export interface WebhookTrigger {
+  mode: TriggerMode
+  wakeWords: readonly string[]
+  mentionsMe: boolean
+}
+
+/** Used when a webhook switches to wake mode with no words given (owner's choice). */
+export const DEFAULT_WAKE_WORDS: readonly string[] = ['mata']
+export const MAX_WAKE_WORDS = 20
+export const MAX_WAKE_WORD_LENGTH = 40
+
+/** = DEBOUNCE_MS: the coalescing window is the shortest spacing there is. */
+export const DEFAULT_MIN_INTERVAL_SECONDS = DEBOUNCE_MS / 1000
+export const MAX_MIN_INTERVAL_SECONDS = 86_400
+
+/** Where a message's readable text sits, after unwrapping (captions of images and videos included). */
+function textOf(content: Rec): string | undefined {
+  const parts: string[] = []
+  if (typeof content.conversation === 'string') parts.push(content.conversation)
+  for (const [node, field] of [['extendedTextMessage', 'text'], ['imageMessage', 'caption'], ['videoMessage', 'caption']] as const) {
+    const value = content[node]
+    if (isRecord(value) && typeof value[field] === 'string') parts.push(value[field] as string)
+  }
+  return parts.length ? parts.join('\n') : undefined
+}
+
+/** `user@server` without a device suffix (`123:4@lid` → `123@lid`); lowercased. */
+export function bareJid(jid: string): string {
+  return jid.trim().toLowerCase().replace(/:\d+(?=@)/, '')
+}
+
+function mentionsIn(value: unknown, into: Set<string>): void {
+  if (!isRecord(value) || !Array.isArray(value.mentionedJid)) return
+  for (const jid of value.mentionedJid.slice(0, 256)) {
+    if (typeof jid === 'string' && jid.includes('@')) into.add(bareJid(jid))
+  }
+}
+
+/**
+ * Text and mentions of one stored or delivered message: `message` after the
+ * wrapper unwrapping, plus the row-level `contextInfo` Evolution keeps beside
+ * it (2.3.7 rewrites extendedTextMessage into `conversation` and keeps the
+ * mentions only there).
+ */
+export function textAndMentions(item: { message?: unknown, contextInfo?: unknown }): { text?: string, mentioned: string[] } {
+  const mentioned = new Set<string>()
+  mentionsIn(item.contextInfo, mentioned)
+  let text: string | undefined
+  if (isRecord(item.message)) {
+    const content = unwrapMessage(item.message)
+    text = textOf(content)
+    for (const node of Object.values(content)) {
+      if (isRecord(node)) mentionsIn(node.contextInfo, mentioned)
+    }
+  }
+  return { ...(text !== undefined ? { text } : {}), mentioned: [...mentioned] }
+}
+
+/** Scripts written without spaces between words: there a word can't be found by its edges. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
+
+/**
+ * One compiled matcher for a list of wake words. Case-insensitive. A word
+ * matches as a whole word (not inside a longer one: `mata` not in
+ * `automata`), edges decided by Unicode letters, digits and `_`; a word
+ * holding characters of an unspaced script (Chinese, Japanese, Korean, Thai, …)
+ * and no Latin letter matches as a plain substring instead.
+ */
+export function wakeWordMatcher(words: readonly string[]): (text: string) => boolean {
+  const substrings: string[] = []
+  const bounded: string[] = []
+  for (const raw of words) {
+    const word = raw.normalize('NFC').trim()
+    if (!word) continue
+    if (UNSPACED.test(word) && !/\p{Script=Latin}/u.test(word)) substrings.push(word.toLowerCase())
+    else bounded.push(word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  }
+  const pattern = bounded.length
+    ? new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_])(?:${bounded.join('|')})(?![\\p{L}\\p{N}\\p{M}_])`, 'iu')
+    : undefined
+  return (text: string) => {
+    const normalized = text.normalize('NFC')
+    if (pattern?.test(normalized)) return true
+    if (substrings.length === 0) return false
+    const lower = normalized.toLowerCase()
+    return substrings.some(word => lower.includes(word))
+  }
+}
+
+/**
+ * Whether one message counts toward a notice under `trigger`:
+ *
+ * - `all`: anything but the account's own sends.
+ * - `wake`: a wake word in its text — the account's own messages included, so
+ *   the owner can wake the bot from their phone, but never one this app sent
+ *   (`sentByApp`: the bot's reply naming itself would wake it again) — or,
+ *   with `mentionsMe`, a mention of the account (`ownJids`, bare) in a message
+ *   someone else sent. `ownJids` undefined = unknown: mentions match nothing.
+ */
+export function messageTriggers(
+  item: Pick<MessageItem, 'fromMe' | 'text' | 'mentioned'> & { sentByApp?: boolean },
+  trigger: WebhookTrigger,
+  matchWord: (text: string) => boolean,
+  ownJids: ReadonlySet<string> | undefined,
+): boolean {
+  switch (trigger.mode) {
+    case 'all':
+      return !item.fromMe
+    case 'wake':
+      if (item.text !== undefined && !item.sentByApp && matchWord(item.text)) return true
+      if (!trigger.mentionsMe || item.fromMe || !ownJids) return false
+      return item.mentioned.some(jid => ownJids.has(jid))
+    default:
+      return assertNeverMode(trigger.mode)
+  }
+}
+
+function assertNeverMode(mode: never): never {
+  throw new TypeError(`unknown trigger mode ${String(mode)}`)
+}
+
+/** Whether a message with mentions could trigger only through `mentionsMe` — i.e. whether the account's own ids are worth reading. */
+export function needsOwnJids(trigger: WebhookTrigger, items: readonly Pick<MessageItem, 'fromMe' | 'mentioned'>[]): boolean {
+  return trigger.mode === 'wake' && trigger.mentionsMe && items.some(i => !i.fromMe && i.mentioned.length > 0)
+}
+
+/** Wake words as stored: trimmed, NFC, de-duplicated case-insensitively. Returns a problem or the list. */
+export function validateWakeWords(list: readonly unknown[]): { words: string[] } | { problem: string } {
+  const words: string[] = []
+  const seen = new Set<string>()
+  for (const raw of list) {
+    if (typeof raw !== 'string') return { problem: 'each wake word must be text.' }
+    const word = raw.normalize('NFC').trim()
+    if (!word) continue
+    const length = [...word].length
+    if (length > MAX_WAKE_WORD_LENGTH) return { problem: `"${[...word].slice(0, 20).join('')}…" is longer than ${MAX_WAKE_WORD_LENGTH} characters.` }
+    if (/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/.test(word)) return { problem: 'a wake word may not contain line breaks or control characters.' }
+    const key = word.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    words.push(word)
+  }
+  if (words.length > MAX_WAKE_WORDS) return { problem: `at most ${MAX_WAKE_WORDS} wake words.` }
+  return { words }
+}
+
+/** A minimum interval as stored: whole seconds in [DEFAULT_MIN_INTERVAL_SECONDS, MAX_MIN_INTERVAL_SECONDS]. */
+export function validMinInterval(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value)
+    && value >= DEFAULT_MIN_INTERVAL_SECONDS && value <= MAX_MIN_INTERVAL_SECONDS
 }
 
 // ── Standard Webhooks signing (https://www.standardwebhooks.com) ───────────
