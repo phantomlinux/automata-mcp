@@ -107,7 +107,7 @@ const MODULES = [
   'server/utils/lookup-cache', 'server/utils/app-db', 'server/utils/net-guard', 'server/utils/mcp-auth', 'server/utils/mcp-scope',
   'server/utils/whatsapp-identity', 'server/utils/evolution-db', 'server/utils/pg-pool',
   'server/utils/keyed-resource', 'server/utils/entitlements', 'server/utils/deadline', 'server/utils/org',
-  'server/utils/tokens', 'server/utils/tool-calls', 'server/utils/evolution', 'server/utils/telegram',
+  'server/utils/tokens', 'server/utils/scope-schema', 'server/utils/tool-calls', 'server/utils/evolution', 'server/utils/telegram',
   'server/utils/message-webhook-core', 'server/utils/message-webhooks',
 ]
 

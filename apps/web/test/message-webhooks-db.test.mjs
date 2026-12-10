@@ -47,13 +47,27 @@ before(async () => {
   core = mods['message-webhook-core']
   // The app's own pool: migrates the fresh database with APP_MIGRATIONS.
   sql = await mods['app-db'].appDb()
-  // Evolution's table, only the columns hasInboundSince reads.
+  // Evolution's tables, only the columns the webhook reads touch:
+  // hasInboundSince, readChatMessagesSince and readOwnLid ("Message"),
+  // readInstanceRecord ("Instance", for the account's own number).
   await sql.unsafe(`
     CREATE TABLE public."Message" (
       id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
       "instanceId" text NOT NULL,
       key jsonb NOT NULL,
-      "messageTimestamp" integer NOT NULL
+      "messageTimestamp" integer NOT NULL,
+      message jsonb NOT NULL DEFAULT '{}'::jsonb,
+      "contextInfo" jsonb
+    )`)
+  await sql.unsafe(`
+    CREATE TABLE public."Instance" (
+      id text PRIMARY KEY,
+      "connectionStatus" text,
+      "ownerJid" text,
+      "profileName" text,
+      "profilePicUrl" text,
+      number text,
+      "disconnectionAt" timestamp
     )`)
   receiver = await startReceiver()
 })
@@ -66,6 +80,7 @@ after(async () => {
     await new Promise(resolve => receiver.server.close(resolve))
   }
   await mods?.['pg-pool'].closeKeyedPool('evo:default').catch(() => {})
+  await mods?.['pg-pool'].closeKeyedPool('evo:default:status').catch(() => {})
   await sql?.end({ timeout: 5 })
   await admin.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`)
   await admin.end({ timeout: 5 })
@@ -160,17 +175,29 @@ async function setup({ token: tokenOver = {}, webhook: webhookOver = {} } = {}) 
 }
 
 /** A received message in Evolution's table, `ageSec` before now. */
-async function addMessage(instance, jid, { ageSec = 5, fromMe = false } = {}) {
+async function addMessage(instance, jid, { ageSec = 5, fromMe = false, id = randomUUID(), message = {}, contextInfo = null, participant } = {}) {
+  const key = { remoteJid: jid, fromMe, id, ...(participant ? { participant } : {}) }
   await sql`
-    INSERT INTO public."Message" ("instanceId", key, "messageTimestamp")
-    VALUES (${instance.instance_id}, ${sql.json({ remoteJid: jid, fromMe, id: randomUUID() })},
-            ${Math.floor(Date.now() / 1000) - ageSec})`
+    INSERT INTO public."Message" ("instanceId", key, "messageTimestamp", message, "contextInfo")
+    VALUES (${instance.instance_id}, ${sql.json(key)},
+            ${Math.floor(Date.now() / 1000) - ageSec}, ${sql.json(message)}, ${contextInfo === null ? null : sql.json(contextInfo)})`
 }
 
-function hint(chatJid, { ageSec = 5, count = 1 } = {}) {
-  const at = new Date(Date.now() - ageSec * 1000).toISOString()
-  return { chatJid, firstMessageAt: at, messageAt: at, count }
+/**
+ * `count` received messages in `chatJid`, `ageSec` old, as the route hands
+ * them to enqueue (extractMessageItems' shape). An array; `enqueue` flattens.
+ */
+function hint(chatJid, { ageSec = 5, count = 1, fromMe = false, text, mentioned = [], id } = {}) {
+  const at = Date.now() - ageSec * 1000
+  return Array.from({ length: count }, (_, n) => ({
+    chatJid, at, fromMe, mentioned,
+    id: id ?? `MSG-${randomUUID()}-${n}`,
+    ...(text !== undefined ? { text } : {}),
+  }))
 }
+
+/** enqueueMessageHints over `hint()` groups. */
+const enqueue = (instanceName, groups) => mw.enqueueMessageHints(instanceName, groups.flat())
 
 async function eventsOf(token) {
   return await sql`SELECT * FROM app.message_webhook_events WHERE webhook = ${token.id} ORDER BY created, id`
@@ -181,16 +208,22 @@ async function rowOf(id) {
   return row
 }
 
-/** Make the token's pending rows due now (instead of waiting out the debounce). */
+/**
+ * Make the token's pending rows due now (instead of waiting out the debounce),
+ * and age its notices' first claims past any minimum interval — as if the
+ * wait had passed, so the claim's interval gate (0035) lets them through.
+ */
 async function makeDue(token, id) {
   await sql`UPDATE app.message_webhook_events SET due_at = now() - interval '1 second'
             WHERE webhook = ${token.id} AND status = 'pending' AND (${id ?? null}::uuid IS NULL OR id = ${id ?? null}::uuid)`
+  await sql`UPDATE app.message_webhook_events SET first_claimed_at = first_claimed_at - interval '2 days'
+            WHERE webhook = ${token.id} AND first_claimed_at IS NOT NULL`
 }
 
 /** Enqueue one hint for `jid` (with its message in the DB), make it due, claim it. */
 async function claimedEvent(s, jid = PHONE) {
   await addMessage(s.instance, jid)
-  assert.equal(await mw.enqueueMessageHints(s.instance.name, [hint(jid)]), 1)
+  assert.equal(await enqueue(s.instance.name, [hint(jid)]), 1)
   await makeDue(s.token)
   const claimed = await mw.claimMessageWebhookEvents(10)
   assert.equal(claimed.length, 1)
@@ -313,7 +346,7 @@ dbTest('(7) a guard resolution that never settles is cut at the deadline: no POS
 dbTest('(8) a message while a row is delivering starts a new pending row', async () => {
   const s = await setup()
   const e = await claimedEvent(s)
-  assert.equal(await mw.enqueueMessageHints(s.instance.name, [hint(PHONE)]), 1)
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE)]), 1)
   const rows = await eventsOf(s.token)
   assert.equal(rows.length, 2)
   const fresh = rows.find(r => r.id !== e.id)
@@ -331,7 +364,7 @@ dbTest('(9) a message while a row is retrying: new id, due no earlier than the r
   assert.equal(retrying.status, 'pending')
   assert.equal(retrying.attempts, 1)
 
-  assert.equal(await mw.enqueueMessageHints(s.instance.name, [hint(PHONE)]), 1)
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE)]), 1)
   const fresh = (await eventsOf(s.token)).find(r => r.id !== e.id)
   assert.ok(fresh, 'a second row')
   assert.equal(fresh.attempts, 0)
@@ -340,8 +373,8 @@ dbTest('(9) a message while a row is retrying: new id, due no earlier than the r
 
 dbTest('(10) two messages while pending and never claimed coalesce into one row', async () => {
   const s = await setup()
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE, { ageSec: 8 })])
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE, { ageSec: 3 })])
+  await enqueue(s.instance.name, [hint(PHONE, { ageSec: 8 })])
+  await enqueue(s.instance.name, [hint(PHONE, { ageSec: 3 })])
   const rows = await eventsOf(s.token)
   assert.equal(rows.length, 1)
   assert.equal(rows[0].message_count, 2)
@@ -352,7 +385,7 @@ dbTest('(11) a retry resends the same id and body; the later message gets its ow
   const s = await setup()
   receiver.status = n => (n === 1 ? 503 : 200)
   await addMessage(s.instance, PHONE)
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE, { count: 2 })])
+  await enqueue(s.instance.name, [hint(PHONE, { count: 2 })])
   await makeDue(s.token)
   assert.equal(await mw.runMessageWebhookWorker(), 1)
   const [first] = await eventsOf(s.token)
@@ -360,7 +393,7 @@ dbTest('(11) a retry resends the same id and body; the later message gets its ow
   assert.equal(first.attempts, 1)
 
   await addMessage(s.instance, PHONE, { ageSec: 1 })
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE, { ageSec: 1 })])
+  await enqueue(s.instance.name, [hint(PHONE, { ageSec: 1 })])
   const later = (await eventsOf(s.token)).find(r => r.id !== first.id)
   await makeDue(s.token, first.id)
   assert.equal(await mw.runMessageWebhookWorker(), 1, 'only the retry is due')
@@ -396,7 +429,7 @@ dbTest('(12) without the secret: enabling is 409, saving it off is allowed', asy
 dbTest('(13) without the secret the worker claims and sends nothing; rows stay pending', async () => {
   const s = await setup()
   await addMessage(s.instance, PHONE)
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE)])
+  await enqueue(s.instance.name, [hint(PHONE)])
   await makeDue(s.token)
   shim.config.webhookSecret = ''
   assert.equal(await mw.runMessageWebhookWorker(), 0)
@@ -413,7 +446,7 @@ dbTest('(14) (15) held rows: older than 24 h dropped, newer kept, delivered once
     INSERT INTO app.message_webhook_events (webhook, chat_jid, first_message_at, last_message_at, due_at, created)
     VALUES (${s.token.id}, '5511999990002@s.whatsapp.net', now() - interval '25 hours', now() - interval '25 hours',
             now() - interval '25 hours', now() - interval '25 hours')`
-  await mw.enqueueMessageHints(s.instance.name, [hint(PHONE)])
+  await enqueue(s.instance.name, [hint(PHONE)])
   await makeDue(s.token)
 
   shim.config.webhookSecret = ''
@@ -440,7 +473,7 @@ dbTest('(14) (15) held rows: older than 24 h dropped, newer kept, delivered once
 dbTest('(16) without the secret enqueue queues nothing', async () => {
   const s = await setup()
   shim.config.webhookSecret = ''
-  assert.equal(await mw.enqueueMessageHints(s.instance.name, [hint(PHONE)]), 0)
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE)]), 0)
   assert.equal((await eventsOf(s.token)).length, 0)
 })
 
@@ -462,7 +495,7 @@ dbTest('(17) live read: confirmed → delivered; none → dropped; read error �
   const other = '5511999990003@s.whatsapp.net'
   await addMessage(s.instance, other, { ageSec: 3600 })
   await addMessage(s.instance, other, { ageSec: 1, fromMe: true })
-  await mw.enqueueMessageHints(s.instance.name, [hint(other)])
+  await enqueue(s.instance.name, [hint(other)])
   await makeDue(s.token)
   const [e2] = await mw.claimMessageWebhookEvents(10)
   await mw.deliverEvent(e2, deadline())
@@ -473,7 +506,7 @@ dbTest('(17) live read: confirmed → delivered; none → dropped; read error �
 
   // The read fails: retried with back-off.
   const third = '5511999990004@s.whatsapp.net'
-  await mw.enqueueMessageHints(s.instance.name, [hint(third)])
+  await enqueue(s.instance.name, [hint(third)])
   await makeDue(s.token)
   const [e3] = await mw.claimMessageWebhookEvents(10)
   shim.override.hasInboundSince = async () => { throw new Error('connection refused') }
@@ -695,11 +728,251 @@ dbTest('(25) prune removes old finished rows only', async () => {
   assert.ok(await rowOf(recent.id), 'recent: kept')
 })
 
-dbTest('(26) token rotation (new token_hash, same row) keeps delivering — current behaviour', async () => {
+dbTest('(26) a new token_hash on the same row keeps delivering (rotation itself: test 36)', async () => {
   const s = await setup()
   await sql`UPDATE app.mcp_tokens SET token_hash = ${randomBytes(32).toString('hex')} WHERE id = ${s.token.id}`
   const e = await claimedEvent(s)
   await mw.deliverEvent(e, deadline())
   assert.equal((await rowOf(e.id)).status, 'delivered')
   assertSignedHint(receiver.requests[0], s.signingSecret)
+})
+
+// ── wake mode, minimum interval, rotation (0035) ───────────────────────────
+
+const GROUP = '120363000000000001@g.us'
+const OWN_PHONE = '5511900000099@s.whatsapp.net'
+const OWN_LID = '111111111111111@lid'
+const OTHER_LID = '222222222222222@lid'
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+dbTest('(27) defaults keep an existing webhook as it was: all mode, 10 s, mentions on, no words', async () => {
+  const s = await setup()
+  const row = await mw.getMessageWebhook(s.token.id)
+  assert.equal(row.trigger_mode, 'all')
+  assert.deepEqual(row.wake_words, [])
+  assert.equal(row.mentions_me, true)
+  assert.equal(row.min_interval_seconds, 10)
+  const view = mw.toPublicWebhook(row)
+  assert.deepEqual([view.triggerMode, view.wakeWords, view.mentionsMe, view.minIntervalSeconds], ['all', [], true, 10])
+})
+
+dbTest('(28) settings: switching to wake fills ["mata"]; [] stays empty; neither words nor mentions → 422; interval bounds', async () => {
+  const s = await setup()
+  const put = input => mw.upsertMessageWebhook(s.token, { url: receiver.url, ...input }, s.user.id)
+  let { webhook } = await put({ triggerMode: 'wake' })
+  assert.deepEqual(webhook.wakeWords, ['mata'])
+  ;({ webhook } = await put({ wakeWords: ['Mata', ' Bot ', 'mata'] }))
+  assert.deepEqual(webhook.wakeWords, ['Mata', 'Bot'])
+  ;({ webhook } = await put({ wakeWords: [] }))
+  assert.deepEqual(webhook.wakeWords, [], 'removed: mentions only')
+  ;({ webhook } = await put({}))
+  assert.deepEqual(webhook.wakeWords, [], 'a save leaving words out keeps them (no refill while in wake mode)')
+  await rejectsWith(put({ mentionsMe: false }), 422, /wake word/)
+  await rejectsWith(put({ wakeWords: ['x'.repeat(41)] }), 422, /Wake words/)
+  await rejectsWith(put({ wakeWords: Array.from({ length: 21 }, (_, i) => `w${i}`) }), 422, /at most 20/)
+  await rejectsWith(put({ minIntervalSeconds: 9 }), 422, /Minimum interval/)
+  await rejectsWith(put({ minIntervalSeconds: 86_401 }), 422, /Minimum interval/)
+  ;({ webhook } = await put({ minIntervalSeconds: 900, wakeWords: ['mata'] }))
+  assert.equal(webhook.minIntervalSeconds, 900)
+  ;({ webhook } = await put({ triggerMode: 'all' }))
+  assert.equal(webhook.triggerMode, 'all')
+  assert.deepEqual(webhook.wakeWords, ['mata'], 'words kept for a later switch back')
+})
+
+dbTest('(29) wake mode: non-matching messages queue nothing; count = triggering messages', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { text: 'hello' }), hint(PHONE, { text: 'automata rocks' })]), 0)
+  assert.equal((await eventsOf(s.token)).length, 0)
+  assert.equal(await enqueue(s.instance.name, [
+    hint(PHONE, { text: 'hi', count: 3 }), hint(PHONE, { text: 'Mata, help', count: 2 }),
+  ]), 1)
+  const [row] = await eventsOf(s.token)
+  assert.equal(row.message_count, 2)
+})
+
+dbTest('(30) wake mode delivery confirms a triggering stored message, not just any message', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  // Stored: a received message without the word only.
+  await addMessage(s.instance, PHONE, { message: { conversation: 'plain' } })
+  await enqueue(s.instance.name, [hint(PHONE, { text: 'mata?' })])
+  await makeDue(s.token)
+  const [e] = await mw.claimMessageWebhookEvents(10)
+  await mw.deliverEvent(e, deadline())
+  let row = await rowOf(e.id)
+  assert.equal(row.status, 'dropped')
+  assert.match(row.last_error, /no triggering message/)
+  assert.equal(receiver.requests.length, 0)
+
+  // The word in an image caption inside an ephemeral wrapper → delivered.
+  await addMessage(s.instance, GROUP, {
+    message: { ephemeralMessage: { message: { imageMessage: { caption: 'look, MATA' } } } },
+    participant: OTHER_LID,
+  })
+  await enqueue(s.instance.name, [hint(GROUP, { text: 'look, MATA' })])
+  await makeDue(s.token)
+  const [g] = await mw.claimMessageWebhookEvents(10)
+  await mw.deliverEvent(g, deadline())
+  row = await rowOf(g.id)
+  assert.equal(row.status, 'delivered')
+  const body = assertSignedHint(receiver.requests[0], s.signingSecret)
+  assert.equal(body.count, 1)
+  assert.ok(!receiver.requests[0].body.includes('MATA'), 'no content in the payload')
+})
+
+dbTest('(31) fromMe with a wake word counts; the app\'s own send never does', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  // The owner, from their phone.
+  await addMessage(s.instance, PHONE, { fromMe: true, id: 'OWNER-1', message: { conversation: 'mata summarise' }, ageSec: 30 })
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, id: 'OWNER-1', text: 'mata summarise', ageSec: 30 })]), 1)
+  await makeDue(s.token)
+  let [e] = await mw.claimMessageWebhookEvents(10)
+  await mw.deliverEvent(e, deadline())
+  assert.equal((await rowOf(e.id)).status, 'delivered')
+
+  // The bot's reply through send-text-message, naming itself, recorded first.
+  mw.noteOwnSend(s.instance, { key: { id: 'APP-1' } })
+  await pause(200)
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, id: 'APP-1', text: 'Mata here: done' })]), 0,
+    'known at enqueue: nothing queued')
+
+  // Recorded only after enqueue: the delivery check drops it.
+  await addMessage(s.instance, PHONE, { fromMe: true, id: 'APP-2', message: { conversation: 'Mata again' }, ageSec: 1 })
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, id: 'APP-2', text: 'Mata again', ageSec: 1 })]), 1)
+  mw.noteOwnSend(s.instance, { key: { id: 'APP-2' } })
+  await pause(200)
+  await makeDue(s.token)
+  ;[e] = await mw.claimMessageWebhookEvents(10)
+  // OWNER-1 is older than this notice's since, so only APP-2 is read.
+  await mw.deliverEvent(e, deadline())
+  const row = await rowOf(e.id)
+  assert.equal(row.status, 'dropped')
+  assert.match(row.last_error, /no triggering message/)
+  assert.equal(receiver.requests.length, 1)
+})
+
+dbTest('(32) mentions of the account by LID (from its own group rows) or phone wake; others and fromMe do not', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
+  mw.forgetOwnJidsForTests()
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  // The account once posted in a LID group: its LID is that row's participant.
+  await addMessage(s.instance, GROUP, { fromMe: true, participant: '111111111111111:3@lid', message: { conversation: 'hi' }, ageSec: 3600 })
+
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OTHER_LID] })]), 0, 'someone else mentioned')
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 1, 'own LID')
+  await addMessage(s.instance, GROUP, { message: { conversation: '@111 look' }, contextInfo: { mentionedJid: [OWN_LID] }, participant: OTHER_LID })
+  await makeDue(s.token)
+  const [e] = await mw.claimMessageWebhookEvents(10)
+  await mw.deliverEvent(e, deadline())
+  assert.equal((await rowOf(e.id)).status, 'delivered')
+
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { mentioned: [OWN_PHONE] })]), 1, 'own phone JID')
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, mentioned: [OWN_PHONE] })]), 0,
+    'the account mentioning itself is not a trigger')
+  const pending = (await eventsOf(s.token)).find(r => r.chat_jid === PHONE)
+  assert.equal(pending.message_count, 1)
+
+  await mw.upsertMessageWebhook(s.token, { url: receiver.url, mentionsMe: false, wakeWords: ['mata'] }, s.user.id)
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 0, 'mentions off')
+})
+
+dbTest('(33) minimum interval across two workers: later triggers fold into one notice at the interval end, new id', async () => {
+  const s = await setup({ webhook: { minIntervalSeconds: 900 } })
+  await addMessage(s.instance, PHONE)
+  // First trigger after a quiet period: normal coalescing only.
+  await enqueue(s.instance.name, [hint(PHONE)])
+  const [first] = await eventsOf(s.token)
+  assert.ok(Date.parse(first.due_at) - Date.now() <= 11_000, 'prompt: due within the 10 s window')
+  await sql`UPDATE app.message_webhook_events SET due_at = now() - interval '1 second' WHERE id = ${first.id}`
+  assert.equal(await mw.runMessageWebhookWorker(), 1)
+  const sent = await rowOf(first.id)
+  assert.equal(sent.status, 'delivered')
+  assert.ok(sent.first_claimed_at)
+
+  // Three more triggers inside the interval: one row, count 3, due at first claim + 900 s.
+  for (let n = 0; n < 3; n++) await enqueue(s.instance.name, [hint(PHONE, { ageSec: 1 })])
+  const later = (await eventsOf(s.token)).filter(r => r.id !== first.id)
+  assert.equal(later.length, 1)
+  assert.equal(later[0].message_count, 3)
+  const expected = Date.parse(sent.first_claimed_at) + 900_000
+  assert.ok(Math.abs(Date.parse(later[0].due_at) - expected) < 2_000, 'due when the interval ends')
+
+  // Forced due early (= an enqueue that raced the claim): two workers, neither takes it.
+  await sql`UPDATE app.message_webhook_events SET due_at = now() - interval '1 second' WHERE id = ${later[0].id}`
+  const early = await Promise.all([mw.claimMessageWebhookEvents(10), mw.claimMessageWebhookEvents(10)])
+  assert.equal(early.flat().length, 0, 'the claim holds it until the interval ends')
+
+  // Interval over: two workers race, exactly one claims; one more POST, a new webhook-id.
+  await sql`UPDATE app.message_webhook_events SET first_claimed_at = first_claimed_at - interval '901 seconds' WHERE id = ${first.id}`
+  const [a, b] = await Promise.all([mw.claimMessageWebhookEvents(10), mw.claimMessageWebhookEvents(10)])
+  const claimed = [...a, ...b]
+  assert.equal(claimed.length, 1)
+  await addMessage(s.instance, PHONE, { ageSec: 1 })
+  await mw.deliverEvent(claimed[0], deadline())
+  assert.equal(receiver.requests.length, 2)
+  const bodies = receiver.requests.map(r => assertSignedHint(r, s.signingSecret))
+  assert.notEqual(bodies[0].eventId, bodies[1].eventId)
+  assert.equal(bodies[1].count, 3)
+})
+
+dbTest('(34) minimum interval: a dropped notice holds nothing back; other chats are independent', async () => {
+  const s = await setup({ webhook: { minIntervalSeconds: 900 } })
+  await enqueue(s.instance.name, [hint(PHONE)])
+  const [first] = await eventsOf(s.token)
+  await sql`UPDATE app.message_webhook_events SET due_at = now() - interval '1 second' WHERE id = ${first.id}`
+  // No stored message: dropped at the live read.
+  assert.equal(await mw.runMessageWebhookWorker(), 1)
+  assert.equal((await rowOf(first.id)).status, 'dropped')
+  await enqueue(s.instance.name, [hint(PHONE, { ageSec: 1 })])
+  const again = (await eventsOf(s.token)).find(r => r.id !== first.id)
+  assert.ok(Date.parse(again.due_at) - Date.now() <= 11_000, 'not pushed out by a dropped notice')
+  await enqueue(s.instance.name, [hint(GROUP)])
+  const group = (await eventsOf(s.token)).find(r => r.chat_jid === GROUP)
+  assert.ok(Date.parse(group.due_at) - Date.now() <= 11_000)
+})
+
+dbTest('(35) default 10 s: a notice while the previous is delivering is due 10 s after its claim, as before', async () => {
+  const s = await setup()
+  const e = await claimedEvent(s)
+  await enqueue(s.instance.name, [hint(PHONE)])
+  const fresh = (await eventsOf(s.token)).find(r => r.id !== e.id)
+  const lower = Date.parse((await rowOf(e.id)).claimed_at) + 10_000
+  assert.ok(Date.parse(fresh.due_at) >= lower - 5)
+  assert.ok(Date.parse(fresh.due_at) <= Math.max(lower, Date.now() + 10_000) + 1_000)
+})
+
+dbTest('(36) rotating the token rotates the webhook secret: new one signs, old fails, only a manager sees it', async () => {
+  const s = await setup()
+  const rotated = await mods.tokens.rotateToken(s.token, { revealWebhookSecret: true })
+  assert.equal(rotated.webhookSecretRotated, true)
+  assert.match(rotated.webhookSigningSecret, /^whsec_/)
+  assert.notEqual(rotated.webhookSigningSecret, s.signingSecret)
+  const e = await claimedEvent(s)
+  await mw.deliverEvent(e, deadline())
+  assert.equal((await rowOf(e.id)).status, 'delivered', 'keeps delivering')
+  const request = receiver.requests[0]
+  assertSignedHint(request, rotated.webhookSigningSecret)
+  const h = request.headers
+  assert.equal(core.verifyWebhook(s.signingSecret, {
+    id: h['webhook-id'], timestamp: h['webhook-timestamp'], signature: h['webhook-signature'],
+  }, request.body, Math.floor(Date.now() / 1000)), false, 'old secret stopped')
+
+  const [token] = await sql`SELECT * FROM app.mcp_tokens WHERE id = ${s.token.id}`
+  const byHolder = await mods.tokens.rotateToken(token)
+  assert.equal(byHolder.webhookSecretRotated, true)
+  assert.equal(byHolder.webhookSigningSecret, undefined, 'not revealed without manage')
+
+  const plain = await setup()
+  await mw.deleteMessageWebhook(plain.token.id)
+  const none = await mods.tokens.rotateToken(plain.token, { revealWebhookSecret: true })
+  assert.equal(none.webhookSecretRotated, undefined)
+  assert.ok(none.token)
+})
+
+dbTest('(37) prune removes the app\'s own-send ids after two days', async () => {
+  const s = await setup()
+  await sql`INSERT INTO app.message_webhook_own_sends (instance, message_id, at)
+            VALUES (${s.instance.id}, 'OLD', now() - interval '3 days'), (${s.instance.id}, 'NEW', now())`
+  await mw.pruneMessageWebhookEvents()
+  const ids = (await sql`SELECT message_id FROM app.message_webhook_own_sends WHERE instance = ${s.instance.id}`).map(r => r.message_id)
+  assert.deepEqual(ids, ['NEW'])
 })
