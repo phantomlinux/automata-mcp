@@ -80,10 +80,29 @@ Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, u
 - DB-backed tests for caps (in `message-webhooks-db.test.mjs`): 11th create in an org at default → 422 (and nothing inserted); update of an existing webhook with the org at the cap → 200; two concurrent creates at limit − 1 → exactly one 200, one 422; 4th enabled on one connection → 422, 4th created disabled → 200, then enabling it → 422, turning another off then enabling → 200; webhooks on a revoked/expired token don't count; connection rate: 2 webhooks on one connection with 40 due rows → ≤ 30 claimed within a 60 s window, each webhook ≤ 30, rest still `pending` with `attempts = 0`; expired token: create → 422, enabled=true → 422, enabled=false → 200, delete → 200; config 0 → no cap.
 - Ingress: remoteJid must be a phone (`\d{5,20}@s.whatsapp.net`), group (`\d{5,40}(-\d{5,20})?@g.us`) or LID (`\d{5,40}@lid`) chat, else skipped; group stubs (messageStubType, no message) skipped; control check runs on content unwrapped from ≤ 4 wrapper levels (deeper = ordinary message, fail open).
 
+## Owner decisions (9 Dec)
+- Plan/org limits: keep defaults (3 enabled per connection, 10 per org), deployment-wide, documented as operator-configurable.
+- Token rotation rotates the webhook's signing secret in the same transaction (`rotateWebhookSecretIn` inside `rotateToken`); webhook keeps delivering with the new secret. Returned once to a manager (`webhookSigningSecret`); the holder gets `webhookSecretRotated: true` only (they never see webhook secrets).
+
+## Wake mode + minimum interval (migration 0035)
+- Columns on `message_webhooks`: `trigger_mode` ('all' default | 'wake'), `wake_words` jsonb (≤ 20), `mentions_me` (default true), `min_interval_seconds` (10..86400, default 10 = DEBOUNCE). Defaults = old behaviour.
+- Ingress: `extractMessageItems` (core) keeps fromMe items plus in-memory `text` (conversation / extendedText / image+video captions after unwrapping), `mentioned` (row + node `contextInfo.mentionedJid`, bare) and `key.id`. `extractMessageHints` = items + `ALL_MODE_ACCEPTS` (unchanged all-mode behaviour, its tests unchanged).
+- `messageTriggers`: all = !fromMe; wake = wake word (whole word, Unicode edges; substring for unspaced scripts without Latin letters) incl. fromMe but never `sentByApp`, or (mentionsMe, !fromMe) a mention of an own id.
+- Own ids: `ownerJid` from `"Instance"` + LID via `lidLinks().lidOf` and `readOwnLid` (newest fromMe group row with `participant LIKE '%@lid'`, 3 s timeout); cached 10 min (1 min on failure / unpaired). Enqueue waits ≤ 1.5 s for them.
+- App's own sends: `app.message_webhook_own_sends` (instance, message_id), written by send-text-message / send-whatsapp-image (`noteOwnSend`), pruned after 2 days; read at enqueue and at the delivery check.
+- Enqueue: one query for the connection's live enabled webhooks, then per webhook `hintsFrom(items, accepts)` and one INSERT per (webhook, chat). Non-triggering messages queue nothing; `count` = triggering messages.
+- Delivery check (wake): `readChatMessagesSince` (oldest 200 rows of the chat since `first_message_at − 1 s`, fromMe included, read-only, 5 s timeout, cancellable) re-evaluated with the webhook's current settings; none triggers → dropped.
+- Interval, per (webhook, chat): new column `first_claimed_at` (set on first claim only). Enqueue due_at adds `max(first_claimed_at of not-dropped rows within interval) + interval`. The claim (advisory-locked) refuses an `attempts = 0` row while another not-dropped row of the chat was first-claimed within the interval — covers an enqueue whose snapshot missed a claim committing concurrently. Folding stays on the `attempts = 0` pending index, so later triggers fold into one row (M1 intact: never into a claimed row), new id per notice.
+- Per chat, not per webhook — owner decision (10 Dec): the existing 10 s spacing is per chat, and a per-webhook gate would change the default (two chats within 10 s) and need a multi-chat notice body.
+
+## Owner decisions (10 Dec)
+- Interval stays per chat; documented in webhooks.md ("Pacing", settings list).
+- Holder rotation: secret stays managers-only; the holder gets `webhookSecretRotated: true` and a notice to ask a manager (documented, "Token rotation").
+- Own LID read from the account's own LID-addressed group rows (`readOwnLid`): kept; unit test with a realistic reforged 3.5.x upsert shape; to verify on a real account.
+- Out of scope for wake words: document captions, edits (dropped as control records), polls (documented, "Wake mode").
+
 ## Open questions (owner)
-- Plan and per-org limits: should Free / Pro differ (webhooks per org, enabled per connection, per-connection rate)? Today one deployment-wide setting each, same on every plan, not written by cloud (`max_*` columns don't cover it).
 - Should the per-connection delivery rate be configurable (today fixed = per-webhook 30/min)?
-- Token rotation: the issue names it as a kill path, but today `rotateToken` only replaces `token_hash` on the same row, so the webhook (keyed on `token_id`) keeps delivering with its signing secret, URL and auth header unchanged (docs/webhooks.md "Token rotation"). Decide whether rotate should disable the webhook, or rotate its signing secret (and return it once, like the token).
 
 ## Review L3, L5, L6
 - L5 (no host or contact number in logs or `last_error`): logs name event + webhook (token) ids and statuses only — chat id dropped from every line (1:1 chat = phone number), enqueue failures name neither chat nor host. Guard refusals → `guardRefusalText` (two fixed strings by net-guard's "does not resolve" phrase), socket/TLS → `networkErrorText` by `code` only (message never read), node:http build errors → `requestBuildErrorText`; all in core, tested with a host:port + phone number in the input. Attempt log `error` = same strings. Save-time 422 from `validUrl` still names the host (shown only to whoever typed it). net-guard's own `DNS lookup failed for <host>` line is pre-existing and outside this feature. The deliveries view still shows `chat_jid` (by design; its readers see the token's chats). Evolution route: the extractor's error logged by class only.
