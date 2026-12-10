@@ -605,6 +605,94 @@ export async function hasInboundSince(
   return row?.found === true
 }
 
+/** Rows `readChatMessagesSince` returns at most: a wake check before one POST, not a page anyone reads. */
+const WAKE_CHECK_ROWS = 200
+
+/** One stored message as a wake-mode check reads it: payload and mentions, held in memory only. */
+export interface WakeCheckRow {
+  id?: string
+  fromMe: boolean
+  message: unknown
+  /** `"contextInfo"` column, where 2.3.7 keeps mentions of a rewritten extendedTextMessage. */
+  contextInfo: unknown
+}
+
+/**
+ * The oldest `WAKE_CHECK_ROWS` messages of one chat stamped at or after
+ * `sinceSec`, the account's own included — a wake-mode webhook's live read
+ * (#381): the notice goes out only if one of them triggers it. Oldest first,
+ * since the notice's `since` is its first triggering message.
+ *
+ * Same bounds as `hasInboundSince` (read-only, statement timeout, cancelled on
+ * `signal`); the text is the caller's to inspect and drop — never stored or
+ * logged. Raw driver errors: the caller retries on any of them.
+ */
+export async function readChatMessagesSince(
+  instance: AppInstance,
+  jid: string,
+  sinceSec: number,
+  signal: AbortSignal,
+): Promise<WakeCheckRow[]> {
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+  signal.throwIfAborted()
+
+  return await query(sql => sql.begin('read only', async (tx) => {
+    await tx`SELECT set_config('statement_timeout', ${String(INBOUND_SINCE_TIMEOUT_MS)}, true)`
+    const statement = tx<WakeCheckRow[]>`
+      SELECT m.key->>'id' AS id,
+             (m.key->>'fromMe') IS NOT DISTINCT FROM 'true' AS "fromMe",
+             m.message,
+             m."contextInfo" AS "contextInfo"
+      FROM "Message" m
+      WHERE m."instanceId" = ${instanceId}
+        AND m.key->>'remoteJid' = ${jid}
+        AND m."messageTimestamp" >= ${Math.floor(sinceSec)}
+      ORDER BY m."messageTimestamp", m.key->>'id'
+      LIMIT ${WAKE_CHECK_ROWS}
+    `
+    if (signal.aborted) statement.cancel()
+    const onAbort = () => statement.cancel()
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await statement
+    }
+    finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }))
+}
+
+/** Bound of `readOwnLid`: one probe, newest rows first; an account that never posted in a LID group walks until it. */
+const OWN_LID_TIMEOUT_MS = 3_000
+
+/**
+ * The account's own LID, from the newest message it sent into a group where
+ * WhatsApp addressed it by LID (`key.participant` of a `fromMe` row) — or
+ * `undefined` when none is found (or found in time). For wake mode's
+ * "mentions me": in LID groups a mention names the LID, not the number.
+ * Raw driver errors.
+ */
+export async function readOwnLid(instance: AppInstance): Promise<string | undefined> {
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+
+  const [row] = await query(sql => sql.begin('read only', async (tx) => {
+    await tx`SELECT set_config('statement_timeout', ${String(OWN_LID_TIMEOUT_MS)}, true)`
+    return await tx<Array<{ participant: string | null }>>`
+      SELECT m.key->>'participant' AS participant
+      FROM "Message" m
+      WHERE m."instanceId" = ${instanceId}
+        AND m.key->>'remoteJid' LIKE '%@g.us'
+        AND (m.key->>'fromMe') = 'true'
+        AND m.key->>'participant' LIKE '%@lid'
+      ORDER BY m."messageTimestamp" DESC
+      LIMIT 1
+    `
+  }))
+  return row?.participant ?? undefined
+}
+
 /** One message this app sent, as `/message/sendText` answered it. */
 export interface SentMessageRef {
   /** `key.id` of the stored row. */

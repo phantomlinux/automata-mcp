@@ -546,6 +546,13 @@ export interface AppMessageWebhook {
   /** Absent (NULL) = every chat the token reaches; a list only narrows. */
   chat_allowlist?: unknown
   enabled: boolean
+  /** 'all' (every received message) or 'wake' (wake words / mentions only). */
+  trigger_mode: 'all' | 'wake'
+  /** jsonb array of strings; used in 'wake' mode. */
+  wake_words: unknown
+  mentions_me: boolean
+  /** Spacing between a chat's notices, seconds (10 = the coalescing window). */
+  min_interval_seconds: number
   created_by?: string
   created?: string
   updated?: string
@@ -575,6 +582,8 @@ export interface AppMessageWebhookEvent {
   delivered_at?: string
   /** Last claim by a worker; enqueue spaces the chat's next hint after it. */
   claimed_at?: string
+  /** First claim; the chat's next notice waits `min_interval_seconds` after it. */
+  first_claimed_at?: string
   created?: string
 }
 

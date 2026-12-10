@@ -1137,4 +1137,44 @@ export const APP_MIGRATIONS: AppMigration[] = [
       CREATE INDEX message_webhook_attempts_webhook_at ON app.message_webhook_attempts (webhook, at);
     `,
   },
+  {
+    name: '0035_message_webhook_triggers',
+    sql: /* sql */ `
+      -- Per-webhook trigger and pacing (#381 follow-up, docs/webhooks.md "Wake mode").
+      -- Defaults keep every existing webhook as it was: 'all' mode, 10 s spacing
+      -- (= the coalescing window, DEBOUNCE_MS).
+      --
+      -- trigger_mode 'wake': a message counts only for a wake word in its text
+      -- or (mentions_me) a mention of the account. The words are the owner's
+      -- configuration, never message content; message text is read in memory
+      -- at enqueue and delivery and stored nowhere.
+      ALTER TABLE app.message_webhooks
+        ADD COLUMN trigger_mode text NOT NULL DEFAULT 'all' CHECK (trigger_mode IN ('all', 'wake')),
+        ADD COLUMN wake_words jsonb NOT NULL DEFAULT '[]'::jsonb
+          CHECK (jsonb_typeof(wake_words) = 'array' AND jsonb_array_length(wake_words) <= 20),
+        ADD COLUMN mentions_me boolean NOT NULL DEFAULT true,
+        ADD COLUMN min_interval_seconds integer NOT NULL DEFAULT 10
+          CHECK (min_interval_seconds BETWEEN 10 AND 86400);
+
+      -- When a notice was first claimed (claimed_at moves with every retry).
+      -- A chat's next notice is held until min_interval_seconds after the
+      -- previous notice's first claim: enqueue computes its due_at from it, and
+      -- the claim (serialized by its advisory lock) re-checks it, so a notice
+      -- inserted while the previous one was being claimed can't go out early.
+      ALTER TABLE app.message_webhook_events ADD COLUMN first_claimed_at timestamptz;
+      CREATE INDEX message_webhook_events_first_claimed
+        ON app.message_webhook_events (webhook, chat_jid, first_claimed_at) WHERE first_claimed_at IS NOT NULL;
+
+      -- Ids of messages this app sent (send-text-message, send-whatsapp-image),
+      -- so a wake word in the bot's own reply never wakes it again. Ids only,
+      -- kept two days (webhooks:prune).
+      CREATE TABLE app.message_webhook_own_sends (
+        instance   text NOT NULL REFERENCES app.instances (id) ON DELETE CASCADE,
+        message_id text NOT NULL CHECK (length(message_id) <= 200),
+        at         timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (instance, message_id)
+      );
+      CREATE INDEX message_webhook_own_sends_at ON app.message_webhook_own_sends (at);
+    `,
+  },
 ]
