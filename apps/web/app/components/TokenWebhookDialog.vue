@@ -23,9 +23,19 @@ interface WebhookView {
   authHeaderSet: boolean
   chatAllowlist: string[] | null
   enabled: boolean
+  triggerMode: 'all' | 'wake'
+  wakeWords: string[]
+  mentionsMe: boolean
+  minIntervalSeconds: number
   created?: string
   updated?: string
 }
+
+/** = the server's DEFAULT_WAKE_WORDS: what switching to wake mode with no words fills in. */
+const DEFAULT_WAKE_WORDS = ['mata']
+/** = DEFAULT_MIN_INTERVAL_SECONDS / MAX_MIN_INTERVAL_SECONDS (message-webhook-core.ts). */
+const MIN_INTERVAL = 10
+const MAX_INTERVAL = 86_400
 
 interface DeliveryView {
   id: string
@@ -56,6 +66,44 @@ const headerValue = ref('')
 const removeHeader = ref(false)
 const allowlistText = ref('')
 const enabled = ref(true)
+const triggerMode = ref<'all' | 'wake'>('all')
+const wakeWordsText = ref('')
+const mentionsMe = ref(true)
+const minIntervalSeconds = ref<number | string>(MIN_INTERVAL)
+
+/**
+ * The user switching the mode (not fillForm, which may load a mentions-only
+ * wake webhook): switching to wake mode with no words fills in the default,
+ * shown so it can be changed or removed.
+ */
+function chooseTriggerMode(value: unknown) {
+  const mode = value === 'wake' ? 'wake' : 'all'
+  if (mode === 'wake' && triggerMode.value === 'all' && !wakeWordsText.value.trim()) {
+    wakeWordsText.value = DEFAULT_WAKE_WORDS.join('\n')
+  }
+  triggerMode.value = mode
+}
+
+/** One word or phrase per line (commas also split). */
+function wakeWordsToSubmit(): string[] {
+  return wakeWordsText.value.split(/[\n,]/).map(word => word.trim()).filter(Boolean)
+}
+
+const intervalValid = computed(() => {
+  const n = Number(minIntervalSeconds.value)
+  return Number.isInteger(n) && n >= MIN_INTERVAL && n <= MAX_INTERVAL
+})
+
+/** Mirrors the server's refusal: wake mode with neither words nor mentions would never send. */
+const wakeNeverTriggers = computed(() =>
+  triggerMode.value === 'wake' && wakeWordsToSubmit().length === 0 && !mentionsMe.value)
+
+function describeInterval(seconds: number): string {
+  if (seconds <= MIN_INTERVAL) return 'no extra spacing (messages within 10 s are combined)'
+  if (seconds % 3600 === 0) return `at most one notice per chat every ${seconds / 3600} h`
+  if (seconds % 60 === 0) return `at most one notice per chat every ${seconds / 60} min`
+  return `at most one notice per chat every ${seconds} s`
+}
 
 const { busy: saving, run: runSave } = useApiAction()
 const { busy: deleting, run: runDelete } = useApiAction()
@@ -71,6 +119,10 @@ function fillForm(w: WebhookView | null) {
   allowlistText.value = (w?.chatAllowlist ?? []).join('\n')
   // Unavailable: saves go out as off, the only kind the server accepts.
   enabled.value = available.value && (w?.enabled ?? true)
+  wakeWordsText.value = (w?.wakeWords ?? []).join('\n')
+  triggerMode.value = w?.triggerMode ?? 'all'
+  mentionsMe.value = w?.mentionsMe ?? true
+  minIntervalSeconds.value = w?.minIntervalSeconds ?? MIN_INTERVAL
 }
 
 async function load() {
@@ -143,6 +195,10 @@ async function save(rotateSecret = false) {
             authHeader: headerToSubmit(),
             chatAllowlist: allowlistToSubmit(),
             enabled: enabled.value,
+            triggerMode: triggerMode.value,
+            wakeWords: wakeWordsToSubmit(),
+            mentionsMe: mentionsMe.value,
+            minIntervalSeconds: Number(minIntervalSeconds.value),
           },
     }),
     {
@@ -285,6 +341,88 @@ function close() {
               </p>
             </div>
 
+            <div class="space-y-2">
+              <Label for="webhook-trigger">Notify on</Label>
+              <Select :model-value="triggerMode" @update:model-value="chooseTriggerMode">
+                <SelectTrigger id="webhook-trigger" class="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">
+                    Every new message
+                  </SelectItem>
+                  <SelectItem value="wake">
+                    Only when woken (wake word or mention)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p class="text-xs text-muted-foreground">
+                <template v-if="triggerMode === 'all'">
+                  Every message someone else sends counts; your own never do.
+                </template>
+                <template v-else>
+                  Only messages containing a wake word (as a whole word, any
+                  case — your own messages too, so you can wake it from your
+                  phone, but never messages sent through Automata), or mentioning this
+                  account, count. Others don't queue anything.
+                </template>
+              </p>
+            </div>
+
+            <template v-if="triggerMode === 'wake'">
+              <div class="space-y-2">
+                <Label for="webhook-wake-words">Wake words</Label>
+                <textarea
+                  id="webhook-wake-words"
+                  v-model="wakeWordsText"
+                  rows="3"
+                  spellcheck="false"
+                  placeholder="Usually your bot's name"
+                  class="w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+                />
+                <p class="text-xs text-muted-foreground">
+                  Usually your bot's name. One per line, up to 20, each at most
+                  40 characters. Chinese, Japanese, Korean or Thai words match
+                  anywhere in the text.
+                </p>
+              </div>
+              <div class="flex items-start gap-2">
+                <Checkbox
+                  id="webhook-mentions-me"
+                  :model-value="mentionsMe"
+                  @update:model-value="value => mentionsMe = value === true"
+                />
+                <Label for="webhook-mentions-me" class="font-normal">
+                  Also when someone @mentions this WhatsApp account
+                </Label>
+              </div>
+              <p v-if="wakeNeverTriggers" class="text-xs text-destructive">
+                With no wake word and mentions off, nothing would ever be sent.
+              </p>
+            </template>
+
+            <div class="space-y-2">
+              <Label for="webhook-interval">Minimum interval (seconds)</Label>
+              <Input
+                id="webhook-interval"
+                v-model="minIntervalSeconds"
+                type="number"
+                :min="MIN_INTERVAL"
+                :max="MAX_INTERVAL"
+                step="1"
+              />
+              <p class="text-xs" :class="intervalValid ? 'text-muted-foreground' : 'text-destructive'">
+                <template v-if="intervalValid">
+                  {{ describeInterval(Number(minIntervalSeconds)) }}. Messages
+                  in between are combined into one notice sent when the
+                  interval ends. 900 (15 min) suits a chat bot.
+                </template>
+                <template v-else>
+                  Whole seconds from {{ MIN_INTERVAL }} to {{ MAX_INTERVAL }}.
+                </template>
+              </p>
+            </div>
+
             <div class="flex items-start gap-2">
               <Checkbox
                 id="webhook-enabled"
@@ -318,6 +456,18 @@ function close() {
               <p class="text-muted-foreground">
                 Chats:
                 {{ webhook.chatAllowlist ? webhook.chatAllowlist.join(', ') : 'every chat the token can read' }}
+              </p>
+              <p class="text-muted-foreground">
+                Notify on:
+                <template v-if="webhook.triggerMode === 'wake'">
+                  wake words ({{ webhook.wakeWords.length ? webhook.wakeWords.join(', ') : 'none' }}){{ webhook.mentionsMe ? ' or mentions of this account' : '' }}
+                </template>
+                <template v-else>
+                  every new message
+                </template>
+              </p>
+              <p class="text-muted-foreground">
+                Minimum interval: {{ describeInterval(webhook.minIntervalSeconds) }}
               </p>
             </template>
           </div>
@@ -426,7 +576,7 @@ function close() {
         <Button variant="ghost" @click="close">
           Close
         </Button>
-        <Button v-if="canManage && !failed" :disabled="saving || loading || headerNeedsReentry" @click="save()">
+        <Button v-if="canManage && !failed" :disabled="saving || loading || headerNeedsReentry || !intervalValid || wakeNeverTriggers" @click="save()">
           {{ saving ? 'Saving…' : webhook ? 'Save' : 'Create webhook' }}
         </Button>
       </DialogFooter>

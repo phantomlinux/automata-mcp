@@ -146,6 +146,8 @@ const newScope = ref<TokenScope>(openScope())
 /** Off until an admin turns it on; see TokenScopeFields. */
 const newDisclaimer = ref<string | null>(null)
 const revealed = ref<string | null>(null)
+/** A rotated token's new webhook signing secret: shown once, after the token. */
+const revealedWebhookSecret = ref<string | null>(null)
 const revealedScope = ref<TokenScope>(openScope())
 /** Which token is mid-revoke, so only that row's button is disabled. */
 const revoking = ref<string | null>(null)
@@ -360,7 +362,8 @@ async function revoke(id: string) {
 async function rotate(token: TokenRow) {
   rotating.value = token.id
   const result = await runRotate(
-    () => $fetch<{ token: string }>(`/api/tokens/${token.id}/rotate`, { method: 'POST' }),
+    () => $fetch<{ token: string, webhookSecretRotated?: boolean, webhookSigningSecret?: string }>(
+      `/api/tokens/${token.id}/rotate`, { method: 'POST' }),
     { failure: 'Could not issue a new secret' },
   )
   rotating.value = null
@@ -368,6 +371,11 @@ async function rotate(token: TokenRow) {
 
   revealed.value = result.token
   revealedScope.value = token.scope
+  // The token's webhook was re-keyed with it (docs/webhooks.md "Token rotation").
+  if (result.webhookSigningSecret) revealedWebhookSecret.value = result.webhookSigningSecret
+  else if (result.webhookSecretRotated) {
+    toast.info('This token\'s webhook got a new signing secret too. Ask whoever manages the connection to give your receiver the new one.')
+  }
   await refresh()
 }
 
@@ -855,5 +863,28 @@ function statusOf(token: TokenRow) {
     />
 
     <RevealTokenDialog :token="revealed" :kind="kind" :instance-id="instanceId" :scope="revealedScope" :tools="catalogueTools" @close="revealed = null" />
+
+    <!-- After the token's own reveal is closed, so one secret is on screen at a time. -->
+    <Dialog
+      :open="Boolean(revealedWebhookSecret) && !revealed"
+      @update:open="value => { if (!value) revealedWebhookSecret = null }"
+    >
+      <DialogContent class="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>New webhook signing secret</DialogTitle>
+          <DialogDescription>
+            Rotating the token also replaced its webhook's signing secret. The
+            webhook keeps delivering, signed with this one; the old secret
+            stopped working. Give it to your receiver now — it is shown only once.
+          </DialogDescription>
+        </DialogHeader>
+        <CopyableSnippet v-if="revealedWebhookSecret" :value="revealedWebhookSecret" aria-label="Copy signing secret" wrap />
+        <DialogFooter>
+          <Button @click="revealedWebhookSecret = null">
+            Done
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </section>
 </template>
