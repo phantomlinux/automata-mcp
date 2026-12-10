@@ -4,33 +4,49 @@ import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
 import type { AppInstance, AppMcpToken, AppMessageWebhook, AppMessageWebhookEvent, Db, MessageWebhookEventStatus } from './app-db'
 import { CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from './chat-jid'
+import { readChatMessagesSince, readInstanceRecord, readOwnLid } from './evolution-db'
 import {
   abortable,
   admitChat,
   allowlistAdmits,
+  bareJid,
   buildHintBody,
   CONNECTION_RATE_PER_MINUTE,
   DEBOUNCE_MS,
   DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
+  DEFAULT_MIN_INTERVAL_SECONDS,
+  DEFAULT_WAKE_WORDS,
   DEFAULT_WEBHOOKS_PER_ORG,
   DELIVERY_DEADLINE_MS,
   DELIVERY_FINISH_MARGIN_MS,
   DELIVERY_WORK_DEADLINE_MS,
   GUARD_REFUSED,
   guardRefusalText,
+  hintsFrom,
   isHintChatJid,
   isRetryableStatus,
   LEASE_MS,
   MAX_DELIVERY_ATTEMPTS,
+  MAX_MIN_INTERVAL_SECONDS,
   type MessageHint,
+  type MessageItem,
+  messageTriggers,
   mintSigningSecret,
+  needsOwnJids,
   networkErrorText,
   requestBuildErrorText,
   retryDelayMs,
   retryOnDeadlock,
   signWebhook,
+  textAndMentions,
+  TRIGGER_MODES,
+  type TriggerMode,
   validateHeaderName,
+  validateWakeWords,
+  validMinInterval,
+  wakeWordMatcher,
   WEBHOOK_RATE_PER_MINUTE,
+  type WebhookTrigger,
   webhookLimit,
 } from './message-webhook-core'
 
@@ -45,12 +61,19 @@ import {
  * per-process worker claims due rows under a lease, claims serialized across
  * replicas by an advisory lock (which is also where the rate caps are spent).
  *
+ * **Per webhook, which messages count and how often** (migration 0035): in
+ * `wake` mode only a wake word or a mention of the account triggers (text read
+ * in memory at enqueue, again from the message DB at delivery, stored and
+ * logged nowhere); `min_interval_seconds` spaces a chat's notices, enforced at
+ * enqueue (due_at) and at the claim (under its lock).
+ *
  * **Payload = hint, live read = fact.** Evolution's delivery is unsigned and
  * ours carries no content. Before every POST the token is authorized again
  * (`authorizeToken`, the decision `resolveMcpAuth` makes), then the limit
  * refusal, `read-messages` in its tool scope, the literal chat in its chat
  * scope and the allowlist; then the message DB must hold a received message in
- * that chat since the event's first. Any failure = `dropped`, nothing sent.
+ * that chat since the event's first (wake mode: a triggering one). Any failure
+ * = `dropped`, nothing sent.
  *
  * **The receiver is a user-chosen address:** `assertPublicUrl` at save and at
  * every delivery, dialled pinned to the approved address (as send-image.ts
@@ -118,6 +141,12 @@ export interface PublicMessageWebhook {
   /** `null` = every chat the token reaches. */
   chatAllowlist: string[] | null
   enabled: boolean
+  /** 'all' = every received message counts; 'wake' = wake words / mentions only. */
+  triggerMode: TriggerMode
+  wakeWords: string[]
+  mentionsMe: boolean
+  /** A chat's notices are at least this far apart (seconds; 10 = coalescing only). */
+  minIntervalSeconds: number
   created?: string
   updated?: string
 }
@@ -130,6 +159,11 @@ export interface MessageWebhookInput {
   chatAllowlist?: string[] | null
   /** `undefined` keeps the stored switch (on, for a new webhook). */
   enabled?: boolean
+  /** `undefined` keeps the stored value (defaults for a new webhook) — same for the next three. */
+  triggerMode?: TriggerMode
+  wakeWords?: string[]
+  mentionsMe?: boolean
+  minIntervalSeconds?: number
   rotateSecret?: boolean
 }
 
@@ -139,6 +173,15 @@ function allowlistOf(value: unknown): string[] | null {
   return value.filter((v): v is string => typeof v === 'string')
 }
 
+function wakeWordsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+}
+
+/** The stored trigger settings, as the matcher takes them. */
+export function triggerOf(row: Pick<AppMessageWebhook, 'trigger_mode' | 'wake_words' | 'mentions_me'>): WebhookTrigger {
+  return { mode: row.trigger_mode, wakeWords: wakeWordsOf(row.wake_words), mentionsMe: row.mentions_me }
+}
+
 export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
   return {
     url: row.url,
@@ -146,9 +189,52 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
     authHeaderSet: row.auth_header_name !== '' && row.auth_header_value !== '',
     chatAllowlist: allowlistOf(row.chat_allowlist),
     enabled: row.enabled,
+    triggerMode: row.trigger_mode,
+    wakeWords: wakeWordsOf(row.wake_words),
+    mentionsMe: row.mentions_me,
+    minIntervalSeconds: row.min_interval_seconds,
     created: row.created,
     updated: row.updated,
   }
+}
+
+/**
+ * The trigger and pacing a save leaves stored, from the input over what is
+ * stored (or the defaults, which keep a webhook as it was before wake mode).
+ * Switching to wake mode with no words given and none stored uses
+ * `DEFAULT_WAKE_WORDS`; an explicit empty list stays empty (mentions only).
+ * Wake mode that could never trigger — no words, mentions off — is refused.
+ */
+export function resolveTriggerSettings(
+  input: Pick<MessageWebhookInput, 'triggerMode' | 'wakeWords' | 'mentionsMe' | 'minIntervalSeconds'>,
+  stored: Pick<AppMessageWebhook, 'trigger_mode' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> | undefined,
+): { triggerMode: TriggerMode, wakeWords: string[], mentionsMe: boolean, minIntervalSeconds: number } {
+  const triggerMode = input.triggerMode ?? stored?.trigger_mode ?? 'all'
+  if (!TRIGGER_MODES.includes(triggerMode)) invalid('Trigger: choose "all" or "wake".')
+
+  let wakeWords: string[]
+  if (input.wakeWords !== undefined) {
+    const checked = validateWakeWords(input.wakeWords)
+    if ('problem' in checked) invalid(`Wake words: ${checked.problem}`)
+    wakeWords = checked.words
+  }
+  else {
+    wakeWords = wakeWordsOf(stored?.wake_words)
+    if (triggerMode === 'wake' && wakeWords.length === 0 && stored?.trigger_mode !== 'wake') {
+      wakeWords = [...DEFAULT_WAKE_WORDS]
+    }
+  }
+
+  const mentionsMe = input.mentionsMe ?? stored?.mentions_me ?? true
+  if (triggerMode === 'wake' && wakeWords.length === 0 && !mentionsMe) {
+    invalid('Wake mode needs a wake word or "mentions of this account"; with neither nothing would ever be sent.')
+  }
+
+  const minIntervalSeconds = input.minIntervalSeconds ?? stored?.min_interval_seconds ?? DEFAULT_MIN_INTERVAL_SECONDS
+  if (!validMinInterval(minIntervalSeconds)) {
+    invalid(`Minimum interval: whole seconds from ${DEFAULT_MIN_INTERVAL_SECONDS} to ${MAX_MIN_INTERVAL_SECONDS}.`)
+  }
+  return { triggerMode, wakeWords, mentionsMe, minIntervalSeconds }
 }
 
 /**
@@ -313,8 +399,7 @@ export async function upsertMessageWebhook(
   }
   if (kind !== 'whatsapp') invalid('Message webhooks are available for WhatsApp connections only.')
 
-  const needsExisting = input.enabled === undefined || input.authHeader === undefined
-  const existing = needsExisting ? await getMessageWebhook(token.id) : undefined
+  const existing = await getMessageWebhook(token.id)
   // Absent `enabled` keeps the stored switch (rotation stays possible), or
   // turns a new one on.
   const enabling = input.enabled ?? !existing
@@ -335,6 +420,9 @@ export async function upsertMessageWebhook(
     }
   }
   const allowlist = input.chatAllowlist ? validAllowlist(input.chatAllowlist) : input.chatAllowlist
+  // Resolved against what was stored when the save began; a concurrent save
+  // of the same webhook is last-writer-wins, as for every other field.
+  const trigger = resolveTriggerSettings(input, existing)
   const secret = mintSigningSecret()
 
   const sql = await appDb()
@@ -348,13 +436,19 @@ export async function upsertMessageWebhook(
     const [upserted] = await tx<(AppMessageWebhook & { inserted: boolean })[]>`
       INSERT INTO app.message_webhooks AS w
         (token_id, instance, url, auth_header_name, auth_header_value, signing_secret,
-         chat_allowlist, enabled, created_by)
+         chat_allowlist, enabled, trigger_mode, wake_words, mentions_me, min_interval_seconds, created_by)
       VALUES (
         ${token.id}, ${instance.id}, ${url}, ${header?.name ?? ''}, ${header?.value ?? ''}, ${secret},
-        ${allowlist ?? null}, ${input.enabled ?? true}, ${actorId}
+        ${allowlist ?? null}, ${input.enabled ?? true},
+        ${trigger.triggerMode}, ${tx.json(trigger.wakeWords)}, ${trigger.mentionsMe}, ${trigger.minIntervalSeconds},
+        ${actorId}
       )
       ON CONFLICT (token_id) DO UPDATE SET
         url = excluded.url,
+        trigger_mode = excluded.trigger_mode,
+        wake_words = excluded.wake_words,
+        mentions_me = excluded.mentions_me,
+        min_interval_seconds = excluded.min_interval_seconds,
         auth_header_name = CASE WHEN ${header === undefined}::boolean
           THEN w.auth_header_name ELSE excluded.auth_header_name END,
         auth_header_value = CASE WHEN ${header === undefined}::boolean
@@ -425,81 +519,250 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
   `
 }
 
-// ── enqueue ────────────────────────────────────────────────────────────────
+// ── the account's own ids and sends (wake mode) ────────────────────────────
+
+/** How long the account's own ids are kept per connection; a re-pair to another number shows within this. */
+const OWN_JIDS_TTL_MS = 10 * 60_000
+/** Kept shorter when the read failed or found no number (not paired yet). */
+const OWN_JIDS_RETRY_MS = 60_000
+/** Enqueue waits this long for the own ids; past it mentions don't match this time (the read still lands in the cache). */
+const OWN_JIDS_ENQUEUE_WAIT_MS = 1_500
+const LID_SHAPE = /^\d+(:\d+)?@lid$/
+const PHONE_SHAPE = /^\d+(:\d+)?@s\.whatsapp\.net$/
+const ownJidsCache = new Map<string, { jids: ReadonlySet<string>, until: number }>()
+const ownJidsInFlight = new Map<string, Promise<ReadonlySet<string>>>()
+
+/** For tests: forget every connection's own ids. */
+export function forgetOwnJidsForTests(): void {
+  ownJidsCache.clear()
+}
 
 /**
- * Queue hints from one Evolution delivery: one statement per chat, fanned out
- * to every webhook on the connection whose allowlist admits it. A `pending` row
- * never claimed (`attempts = 0`) absorbs later messages and keeps its `due_at`,
- * so a hint goes out at most `DEBOUNCE_MS` after the first message it covers.
+ * The ids a mention of this account can carry, bare: its phone JID (Evolution's
+ * `ownerJid`) and its LID — from the message DB's LID links, or from the
+ * newest message it sent into a LID-addressed group. Needs the message DB (the
+ * wake check needs it anyway). Throws when `ownerJid` can't be read; a LID not
+ * found leaves only the phone JID (mentions by LID then don't match).
+ */
+async function ownAccountJids(instance: AppInstance): Promise<ReadonlySet<string>> {
+  const cached = ownJidsCache.get(instance.id)
+  if (cached && cached.until > Date.now()) return cached.jids
+  const running = ownJidsInFlight.get(instance.id)
+  if (running) return await running
+
+  const read = (async () => {
+    const jids = new Set<string>()
+    if (!canReadMessages(instance)) return jids
+    try {
+      const owner = (await readInstanceRecord(instance))?.ownerJid
+      if (owner && PHONE_SHAPE.test(owner)) {
+        const phone = bareJid(owner)
+        jids.add(phone)
+        const linked = (await lidLinks(instance)).lidOf.get(phone)
+        if (linked) jids.add(bareJid(linked))
+      }
+      if (jids.size > 0) {
+        const lid = await readOwnLid(instance).catch((error: unknown) => {
+          log(`connection ${instance.id}: could not read the account's own LID (mentions by LID won't wake):`,
+            error instanceof Error ? error.message : 'unknown error')
+          return undefined
+        })
+        if (lid && LID_SHAPE.test(lid)) jids.add(bareJid(lid))
+      }
+      ownJidsCache.set(instance.id, { jids, until: Date.now() + (jids.size ? OWN_JIDS_TTL_MS : OWN_JIDS_RETRY_MS) })
+      return jids
+    }
+    catch (error) {
+      ownJidsCache.set(instance.id, { jids, until: Date.now() + OWN_JIDS_RETRY_MS })
+      throw error
+    }
+  })()
+  ownJidsInFlight.set(instance.id, read)
+  try {
+    return await read
+  }
+  finally {
+    ownJidsInFlight.delete(instance.id)
+  }
+}
+
+/**
+ * Remember a message this app sent, so a wake word in it never wakes a
+ * wake-mode webhook (the bot's reply naming the bot). Fire and forget; ids only.
+ */
+export function noteOwnSend(instance: AppInstance, result: unknown): void {
+  const key = typeof result === 'object' && result !== null ? (result as { key?: unknown }).key : undefined
+  const id = typeof key === 'object' && key !== null ? (key as { id?: unknown }).id : undefined
+  if (typeof id !== 'string' || !id || id.length > 200) return
+  void appDb()
+    .then(sql => sql`
+      INSERT INTO app.message_webhook_own_sends (instance, message_id) VALUES (${instance.id}, ${id})
+      ON CONFLICT DO NOTHING
+    `)
+    .catch((error: unknown) => {
+      log(`connection ${instance.id}: could not record a send as the app's own:`, error)
+    })
+}
+
+/** Which of `ids` this app sent on this connection. */
+async function ownSendsAmong(sql: Db, instanceId: string, ids: readonly string[]): Promise<ReadonlySet<string>> {
+  if (ids.length === 0) return new Set()
+  const rows = await sql<{ message_id: string }[]>`
+    SELECT message_id FROM app.message_webhook_own_sends
+    WHERE instance = ${instanceId} AND message_id = ANY(${[...ids]}::text[])
+  `
+  return new Set(rows.map(r => r.message_id))
+}
+
+// ── enqueue ────────────────────────────────────────────────────────────────
+
+interface EnqueueTarget extends Pick<AppMessageWebhook, 'token_id' | 'trigger_mode' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> {
+  instance_id: string
+}
+
+/**
+ * Queue hints from one Evolution delivery's messages. Each live, enabled
+ * webhook on the connection decides which messages count (`messageTriggers`:
+ * every received one in `all` mode, wake words / mentions in `wake` mode);
+ * nothing is queued for one that none triggered. Message text is looked at
+ * here, in memory, and goes nowhere: the row holds chat, times and a count.
  *
- * A claimed row is never folded into: the receiver may already hold its id and
- * would drop a resend as a duplicate. New messages get a new row and id, due no
- * earlier than `DEBOUNCE_MS` after the chat's last claim and not before the
- * chat's retrying row, so it can't overtake that back-off.
+ * Per (webhook, chat), one statement. A `pending` row never claimed
+ * (`attempts = 0`) absorbs later messages and keeps its `due_at`. A claimed
+ * row is never folded into: the receiver may already hold its id and would
+ * drop a resend as a duplicate. A new row is due no earlier than
+ * `DEBOUNCE_MS` from now, `DEBOUNCE_MS` after the chat's last claim, the
+ * webhook's `min_interval_seconds` after the first claim of the chat's
+ * previous (not dropped) notice, and the chat's retrying row — so it can't
+ * overtake that back-off. The claim re-checks the interval (claimMessageWebhookEvents).
  *
  * Scope is decided at delivery; webhooks on revoked or expired tokens are
  * skipped here. Never throws (Evolution gets its 200); returns rows touched,
  * and queues nothing without the secret.
  */
-export async function enqueueMessageHints(instanceName: string, hints: MessageHint[]): Promise<number> {
-  if (hints.length === 0 || !messageWebhooksAvailable()) return 0
-  let touched = 0
+export async function enqueueMessageHints(instanceName: string, items: readonly MessageItem[]): Promise<number> {
+  if (items.length === 0 || !messageWebhooksAvailable()) return 0
   let sql: Awaited<ReturnType<typeof appDb>>
+  let targets: EnqueueTarget[]
   try {
     sql = await appDb()
+    targets = await sql<EnqueueTarget[]>`
+      SELECT w.token_id, w.trigger_mode, w.wake_words, w.mentions_me, w.min_interval_seconds, i.id AS instance_id
+      FROM app.message_webhooks w
+      JOIN app.instances i ON i.id = w.instance
+      JOIN app.mcp_tokens t ON t.id = w.token_id
+      WHERE i.name = ${instanceName} AND i.kind = 'whatsapp' AND w.enabled
+        AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
+    `
   }
   catch (error) {
     log('could not queue message hints: app database unavailable', error)
     return 0
   }
-  const debounce = interval(DEBOUNCE_MS)
+  if (targets.length === 0) return 0
   // Retries stay inside the route's wait; past it the hint is lost anyway.
   const deadline = Date.now() + ENQUEUE_DEADLINE_MS
-  for (const hint of hints) {
-    try {
-      // With >= 2 webhooks on a chat this can deadlock against a claim's
-      // UPDATE; as the victim, the hint would be lost for every webhook.
-      const result = await retryOnDeadlock(() => sql`
-        INSERT INTO app.message_webhook_events AS e
-          (webhook, chat_jid, first_message_at, last_message_at, message_count, due_at)
-        SELECT w.token_id, ${hint.chatJid}::text,
-               ${hint.firstMessageAt}::timestamptz, ${hint.messageAt}::timestamptz, ${hint.count}::integer,
-               greatest(
-                 now() + ${debounce}::interval,
-                 (SELECT max(d.claimed_at) FROM app.message_webhook_events d
-                  WHERE d.webhook = w.token_id AND d.chat_jid = ${hint.chatJid}
-                    AND d.claimed_at > now() - ${debounce}::interval) + ${debounce}::interval,
-                 -- claimed_at IS NOT NULL: implied (attempts >= 1), lets the
-                 -- partial index on claims serve it.
-                 (SELECT max(r.due_at) FROM app.message_webhook_events r
-                  WHERE r.webhook = w.token_id AND r.chat_jid = ${hint.chatJid}
-                    AND r.status = 'pending' AND r.attempts >= 1 AND r.claimed_at IS NOT NULL)
-               )
-        FROM app.message_webhooks w
-        JOIN app.instances i ON i.id = w.instance
-        JOIN app.mcp_tokens t ON t.id = w.token_id
-        WHERE i.name = ${instanceName} AND i.kind = 'whatsapp' AND w.enabled
-          AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
-          -- Pre-filter only, deciding nothing: a LID on either side may be the
-          -- other's phone chat, which delivery's allowlist check settles.
-          AND (w.chat_allowlist IS NULL
-            OR w.chat_allowlist ? ${hint.chatJid}::text
-            OR ${hint.chatJid}::text LIKE '%@lid'
-            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(w.chat_allowlist) a WHERE a LIKE '%@lid'))
-        ON CONFLICT (webhook, chat_jid) WHERE status = 'pending' AND attempts = 0 DO UPDATE SET
-          message_count = e.message_count + excluded.message_count,
-          first_message_at = least(e.first_message_at, excluded.first_message_at),
-          last_message_at = greatest(e.last_message_at, excluded.last_message_at)
-      `, deadline)
-      touched += result.count
+
+  // Read at most once per delivery, and only when some wake webhook needs it.
+  let own: { jids?: ReadonlySet<string>, sent?: ReadonlySet<string> } | undefined
+  const ownFacts = async (instanceId: string) => {
+    if (own) return own
+    own = {}
+    const instance = await getRow<AppInstance>('instances', instanceId).catch(() => undefined)
+    const anyMentionNeed = targets.some(t => needsOwnJids(triggerOf(t), items))
+    if (instance && anyMentionNeed) {
+      own.jids = await withDeadline(ownAccountJids(instance), OWN_JIDS_ENQUEUE_WAIT_MS, 'own account ids')
+        .catch(() => undefined)
     }
-    catch (error) {
-      log('could not queue a message hint:', error)
+    const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
+    own.sent = await ownSendsAmong(sql, instanceId, fromMeIds).catch((error: unknown) => {
+      // Unknown: a fromMe wake word may queue; the delivery check reads again and drops the app's own.
+      log('could not read the app\'s own sends:', error)
+      return undefined
+    })
+    return own
+  }
+
+  let touched = 0
+  for (const target of targets) {
+    const trigger = triggerOf(target)
+    let accepts: (item: MessageItem) => boolean
+    switch (trigger.mode) {
+      case 'all':
+        accepts = item => messageTriggers(item, trigger, () => false, undefined)
+        break
+      case 'wake': {
+        const facts = await ownFacts(target.instance_id)
+        const matchWord = wakeWordMatcher(trigger.wakeWords)
+        accepts = item => messageTriggers(
+          { ...item, sentByApp: item.fromMe && item.id !== undefined && facts.sent?.has(item.id) === true },
+          trigger, matchWord, facts.jids)
+        break
+      }
+      default:
+        assertNever(trigger.mode, 'trigger mode')
+    }
+    for (const hint of hintsFrom(items, accepts)) {
+      try {
+        touched += await insertHint(sql, target, hint, deadline)
+      }
+      catch (error) {
+        log(`could not queue a message hint for webhook ${target.token_id}:`, error)
+      }
     }
   }
   if (touched > 0) kickMessageWebhookWorker()
   return touched
+}
+
+async function insertHint(
+  sql: Awaited<ReturnType<typeof appDb>>,
+  target: EnqueueTarget,
+  hint: MessageHint,
+  deadline: number,
+): Promise<number> {
+  const debounce = interval(DEBOUNCE_MS)
+  const spacing = interval(target.min_interval_seconds * 1000)
+  // With >= 2 webhooks on a chat this can deadlock against a claim's UPDATE;
+  // as the victim, the hint would be lost.
+  const result = await retryOnDeadlock(() => sql`
+    INSERT INTO app.message_webhook_events AS e
+      (webhook, chat_jid, first_message_at, last_message_at, message_count, due_at)
+    SELECT w.token_id, ${hint.chatJid}::text,
+           ${hint.firstMessageAt}::timestamptz, ${hint.messageAt}::timestamptz, ${hint.count}::integer,
+           greatest(
+             now() + ${debounce}::interval,
+             (SELECT max(d.claimed_at) FROM app.message_webhook_events d
+              WHERE d.webhook = w.token_id AND d.chat_jid = ${hint.chatJid}
+                AND d.claimed_at > now() - ${debounce}::interval) + ${debounce}::interval,
+             -- The webhook's minimum interval, from the previous notice's first
+             -- claim. A dropped notice sent nothing, so it holds nothing back.
+             (SELECT max(f.first_claimed_at) FROM app.message_webhook_events f
+              WHERE f.webhook = w.token_id AND f.chat_jid = ${hint.chatJid}
+                AND f.first_claimed_at > now() - ${spacing}::interval
+                AND f.status <> 'dropped') + ${spacing}::interval,
+             -- claimed_at IS NOT NULL: implied (attempts >= 1), lets the
+             -- partial index on claims serve it.
+             (SELECT max(r.due_at) FROM app.message_webhook_events r
+              WHERE r.webhook = w.token_id AND r.chat_jid = ${hint.chatJid}
+                AND r.status = 'pending' AND r.attempts >= 1 AND r.claimed_at IS NOT NULL)
+           )
+    FROM app.message_webhooks w
+    JOIN app.mcp_tokens t ON t.id = w.token_id
+    WHERE w.token_id = ${target.token_id} AND w.enabled
+      AND NOT t.revoked AND (t.expires_at IS NULL OR t.expires_at > now())
+      -- Pre-filter only, deciding nothing: a LID on either side may be the
+      -- other's phone chat, which delivery's allowlist check settles.
+      AND (w.chat_allowlist IS NULL
+        OR w.chat_allowlist ? ${hint.chatJid}::text
+        OR ${hint.chatJid}::text LIKE '%@lid'
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(w.chat_allowlist) a WHERE a LIKE '%@lid'))
+    ON CONFLICT (webhook, chat_jid) WHERE status = 'pending' AND attempts = 0 DO UPDATE SET
+      message_count = e.message_count + excluded.message_count,
+      first_message_at = least(e.first_message_at, excluded.first_message_at),
+      last_message_at = greatest(e.last_message_at, excluded.last_message_at)
+  `, deadline)
+  return result.count
 }
 
 // ── delivery ───────────────────────────────────────────────────────────────
@@ -640,14 +903,54 @@ const LIVE_READ_SLACK_S = 1
  */
 async function liveReadFinding(
   instance: AppInstance,
+  webhook: AppMessageWebhook,
   e: AppMessageWebhookEvent,
   signal: AbortSignal,
 ): Promise<{ drop: string } | { confirmed: true }> {
   if (!canReadMessages(instance)) return { drop: MESSAGE_DB_UNAVAILABLE }
   const sinceMs = Date.parse(e.first_message_at)
-  const found = await hasInboundSince(instance, [e.chat_jid], Math.floor(sinceMs / 1000) - LIVE_READ_SLACK_S, signal)
-  if (found) return { confirmed: true }
-  return { drop: `no new message in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
+  const sinceSec = Math.floor(sinceMs / 1000) - LIVE_READ_SLACK_S
+  const trigger = triggerOf(webhook)
+  switch (trigger.mode) {
+    case 'all': {
+      const found = await hasInboundSince(instance, [e.chat_jid], sinceSec, signal)
+      if (found) return { confirmed: true }
+      return { drop: `no new message in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
+    }
+    case 'wake':
+      if (await wakeConfirmed(instance, trigger, e.chat_jid, sinceSec, signal)) return { confirmed: true }
+      return { drop: `no triggering message (wake word or mention) in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
+    default:
+      return assertNever(trigger.mode, 'trigger mode')
+  }
+}
+
+/**
+ * Wake mode's live read: one of the chat's stored messages since the notice's
+ * first triggers it under the webhook's *current* settings — the payload only
+ * said one did. The app's own sends never count. Text is inspected here and
+ * dropped. Throws on a read failure (the caller retries).
+ */
+async function wakeConfirmed(
+  instance: AppInstance,
+  trigger: WebhookTrigger,
+  chatJid: string,
+  sinceSec: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const rows = await readChatMessagesSince(instance, chatJid, sinceSec, signal)
+  if (rows.length === 0) return false
+  const items = rows.map(row => ({ id: row.id ?? undefined, fromMe: row.fromMe, ...textAndMentions(row) }))
+  const sql = await appDb()
+  const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
+  const sent = await ownSendsAmong(sql, instance.id, fromMeIds)
+  const matchWord = wakeWordMatcher(trigger.wakeWords)
+  const sentByApp = (i: (typeof items)[number]) => i.fromMe && i.id !== undefined && sent.has(i.id)
+  // Wake words first: the own ids are another read, needed only for mentions.
+  if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, undefined))) return true
+  if (!needsOwnJids(trigger, items)) return false
+  const ownJids = await ownAccountJids(instance)
+  return items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, ownJids))
 }
 
 type PostOutcome =
@@ -796,7 +1099,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
 
   let finding: Awaited<ReturnType<typeof liveReadFinding>>
   try {
-    finding = await liveReadFinding(decision.instance, e, signal)
+    finding = await liveReadFinding(decision.instance, webhook, e, signal)
   }
   catch (error) {
     if (signal.aborted) {
@@ -947,8 +1250,18 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
         SELECT e.id, e.webhook, w.instance, e.due_at
         FROM app.message_webhook_events e
         JOIN app.message_webhooks w ON w.token_id = e.webhook
-        WHERE (e.status = 'pending' AND e.due_at <= now())
-           OR (e.status = 'delivering' AND e.lease_until < now())
+        WHERE ((e.status = 'pending' AND e.due_at <= now())
+            OR (e.status = 'delivering' AND e.lease_until < now()))
+          -- The minimum interval, decided here as well as at enqueue: a notice
+          -- never sent waits until min_interval_seconds after the first claim
+          -- of the chat's previous (not dropped) notice. Enqueue's due_at can
+          -- miss a claim that committed after its snapshot; claims can't miss
+          -- each other (the lock above).
+          AND NOT (e.attempts = 0 AND EXISTS (
+            SELECT 1 FROM app.message_webhook_events p
+            WHERE p.webhook = e.webhook AND p.chat_jid = e.chat_jid AND p.id <> e.id
+              AND p.first_claimed_at > now() - make_interval(secs => w.min_interval_seconds)
+              AND p.status <> 'dropped'))
       ),
       budget AS (
         SELECT w.webhook,
@@ -1000,6 +1313,7 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
         lease_until = clock_timestamp() + ${interval(LEASE_MS)}::interval,
         lease_owner = gen_random_uuid()::text,
         claimed_at = clock_timestamp(),
+        first_claimed_at = coalesce(e.first_claimed_at, clock_timestamp()),
         attempts = e.attempts + 1
       FROM picked p
       WHERE e.id = p.id
@@ -1066,7 +1380,10 @@ export async function runMessageWebhookWorker(limit = CLAIM_LIMIT): Promise<numb
   return claimed.length
 }
 
-/** Daily: finished rows past retention, their attempts by cascade. Idempotent. */
+/** The app's own sends are needed only while a notice about them can still be checked (held ≤ 24 h). */
+const OWN_SEND_RETENTION = '2 days'
+
+/** Daily: finished rows past retention, their attempts by cascade, and old own-send ids. Idempotent. */
 export async function pruneMessageWebhookEvents(): Promise<number> {
   const sql = await appDb()
   const result = await sql`
@@ -1074,7 +1391,25 @@ export async function pruneMessageWebhookEvents(): Promise<number> {
     WHERE status IN ('delivered', 'failed', 'dropped')
       AND created < now() - ${EVENT_RETENTION}::interval
   `
+  await sql`DELETE FROM app.message_webhook_own_sends WHERE at < now() - ${OWN_SEND_RETENTION}::interval`
   return result.count
+}
+
+/**
+ * New signing secret for a token's webhook, inside the caller's transaction —
+ * token rotation's half (owner decision: rotating a token rotates its
+ * webhook's secret too). The old secret stops at commit; a delivery that read
+ * the row before then may still go out signed with it (≤ its 30 s deadline).
+ * `undefined` when the token has no webhook.
+ */
+export async function rotateWebhookSecretIn(tx: Db, tokenId: string): Promise<string | undefined> {
+  const secret = mintSigningSecret()
+  const [row] = await tx<{ signing_secret: string }[]>`
+    UPDATE app.message_webhooks SET signing_secret = ${secret}, updated = now()
+    WHERE token_id = ${tokenId}
+    RETURNING signing_secret
+  `
+  return row?.signing_secret
 }
 
 // ── the per-process loop ───────────────────────────────────────────────────

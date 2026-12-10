@@ -83,6 +83,8 @@ export default defineKindTool({
     // a wedged account sends keep answering 200 and stay PENDING. So it clears
     // no dead-socket evidence; the ack, read back later, decides (#239).
     watchSendAck(instance, result)
+    // A wake word in this reply must not wake a wake-mode webhook (message-webhooks.ts).
+    noteOwnSend(instance, result)
     return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
   },
 })

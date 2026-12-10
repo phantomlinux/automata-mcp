@@ -68,9 +68,11 @@ export default defineEventHandler(async (event) => {
 
   // New messages: queue hints, ack. The instance name is matched against
   // WhatsApp rows with a webhook on, so a foreign name queues nothing.
-  let messages: ReturnType<typeof extractMessageHints>
+  // Items carry text and mentions for wake mode, in memory only: never stored,
+  // logged or forwarded (the queued row holds chat, times and a count).
+  let messages: ReturnType<typeof extractMessageItems>
   try {
-    messages = extractMessageHints(payload, Date.now())
+    messages = extractMessageItems(payload, Date.now())
   }
   catch (error) {
     // Class only: a parse error's message can quote the payload it choked on.
@@ -85,7 +87,7 @@ export default defineEventHandler(async (event) => {
     // would stall every later one. Past the deadline the hint is lost (a 200
     // isn't retried anyway); a late enqueue is harmless.
     try {
-      await withDeadline(enqueueMessageHints(messages.instance, messages.hints), ENQUEUE_DEADLINE_MS, 'queue message hints')
+      await withDeadline(enqueueMessageHints(messages.instance, messages.items), ENQUEUE_DEADLINE_MS, 'queue message hints')
     }
     catch (error) {
       console.error('[webhook] message hints dropped:', error instanceof Error ? error.message : 'unknown error')

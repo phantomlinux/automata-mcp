@@ -76,6 +76,8 @@ export default defineKindTool({
     }
     // Same receipt read-back as text sends (#239): a 200 means queued.
     watchSendAck(instance, result)
+    // Its caption may name the bot; see send-text-message.
+    noteOwnSend(instance, result)
     return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
   },
 })
