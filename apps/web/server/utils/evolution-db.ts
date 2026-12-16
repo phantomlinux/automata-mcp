@@ -668,7 +668,9 @@ const OWN_LID_TIMEOUT_MS = 3_000
 
 /**
  * The account's own LID, from the newest message it sent into a group where
- * WhatsApp addressed it by LID (`key.participant` of a `fromMe` row) — or
+ * WhatsApp stored its LID — `key.participant` of a `fromMe` row in a
+ * LID-addressed group, `key.participantAlt` in a phone-addressed one (the same
+ * either-field rule as `senderOf`) — or
  * `undefined` when none is found (or found in time). For wake mode's
  * "mentions me": in LID groups a mention names the LID, not the number.
  * Raw driver errors.
@@ -679,18 +681,19 @@ export async function readOwnLid(instance: AppInstance): Promise<string | undefi
 
   const [row] = await query(sql => sql.begin('read only', async (tx) => {
     await tx`SELECT set_config('statement_timeout', ${String(OWN_LID_TIMEOUT_MS)}, true)`
-    return await tx<Array<{ participant: string | null }>>`
-      SELECT m.key->>'participant' AS participant
+    return await tx<Array<{ lid: string | null }>>`
+      SELECT CASE WHEN m.key->>'participant' LIKE '%@lid'
+                  THEN m.key->>'participant' ELSE m.key->>'participantAlt' END AS lid
       FROM "Message" m
       WHERE m."instanceId" = ${instanceId}
         AND m.key->>'remoteJid' LIKE '%@g.us'
         AND (m.key->>'fromMe') = 'true'
-        AND m.key->>'participant' LIKE '%@lid'
+        AND (m.key->>'participant' LIKE '%@lid' OR m.key->>'participantAlt' LIKE '%@lid')
       ORDER BY m."messageTimestamp" DESC
       LIMIT 1
     `
   }))
-  return row?.participant ?? undefined
+  return row?.lid ?? undefined
 }
 
 /** One message this app sent, as `/message/sendText` answered it. */

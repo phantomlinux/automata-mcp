@@ -175,8 +175,11 @@ async function setup({ token: tokenOver = {}, webhook: webhookOver = {} } = {}) 
 }
 
 /** A received message in Evolution's table, `ageSec` before now. */
-async function addMessage(instance, jid, { ageSec = 5, fromMe = false, id = randomUUID(), message = {}, contextInfo = null, participant } = {}) {
-  const key = { remoteJid: jid, fromMe, id, ...(participant ? { participant } : {}) }
+async function addMessage(instance, jid, { ageSec = 5, fromMe = false, id = randomUUID(), message = {}, contextInfo = null, participant, participantAlt } = {}) {
+  const key = {
+    remoteJid: jid, fromMe, id,
+    ...(participant ? { participant } : {}), ...(participantAlt ? { participantAlt } : {}),
+  }
   await sql`
     INSERT INTO public."Message" ("instanceId", key, "messageTimestamp", message, "contextInfo")
     VALUES (${instance.instance_id}, ${sql.json(key)},
@@ -873,6 +876,23 @@ dbTest('(32) mentions of the account by LID (from its own group rows) or phone w
 
   await mw.upsertMessageWebhook(s.token, { url: receiver.url, mentionsMe: false, wakeWords: ['mata'] }, s.user.id)
   assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 0, 'mentions off')
+})
+
+dbTest('(32a) the account\'s LID stored only as the alternate participant of its group rows: a mention of it wakes', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  // A phone-addressed group: the phone JID is the participant, the LID rides beside it.
+  await addMessage(s.instance, GROUP, {
+    fromMe: true, participant: OWN_PHONE, participantAlt: OWN_LID, message: { conversation: 'hi' }, ageSec: 3600,
+  })
+  assert.equal(await mods['evolution-db'].readOwnLid(s.instance), OWN_LID)
+
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OTHER_LID] })]), 0, 'someone else mentioned')
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 1, 'own LID')
+  await addMessage(s.instance, GROUP, { message: { conversation: '@111 look' }, contextInfo: { mentionedJid: [OWN_LID] }, participant: OTHER_LID })
+  await makeDue(s.token)
+  assert.equal(await mw.runMessageWebhookWorker(), 1)
+  assert.equal((await eventsOf(s.token))[0].status, 'delivered')
 })
 
 dbTest('(33) minimum interval across two workers: later triggers fold into one notice at the interval end, new id', async () => {
