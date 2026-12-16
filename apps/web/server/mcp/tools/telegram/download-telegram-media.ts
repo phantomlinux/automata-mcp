@@ -18,6 +18,8 @@ import { z } from 'zod'
 export default defineKindTool({
   name: 'download-telegram-media',
   kind: 'telegram',
+  category: 'media',
+  summary: 'Downloads the photo or file a message carries.',
   title: 'Download Telegram media',
   description:
     'Download the file a Telegram message carries — a photo, video, video note, voice message, '

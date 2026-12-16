@@ -52,25 +52,32 @@ export async function newOrganizationLimits(db: Db): Promise<OrgLimits & { plan_
   // the same kind of fact: the cloud service decides them per plan, this app
   // only obeys them (tool-calls.ts, historyLimited in instances.ts).
   const [defaults] = await db<(OrgLimits & { plan_label?: string, tool_calls_required?: boolean })[]>`
-    SELECT max_connections, max_tokens, max_members, plan_label, tool_calls_required, recent_history_only
+    SELECT max_connections, max_tokens, max_members, plan_label, tool_calls_required, recent_history_only,
+           max_tool_calls_per_week, free_tier
     FROM app.entitlement_defaults WHERE id = 'new_organization'
   `
   if (!defaults) {
     console.error('[entitlements] no limits for new organizations yet: the cloud service writes them when it starts. Refusing the signup.')
     throw createError({ statusCode: 503, statusMessage: 'Sign-up is briefly unavailable. Try again in a minute.' })
   }
+  // An older cloud service leaves free_tier unset. Leave it out of the insert
+  // then, so the column default (1, the original Free) applies rather than a
+  // NULL the NOT NULL column refuses — the organization is born on the limits
+  // that cloud service wrote, which are version 1's.
+  if (defaults.free_tier == null) delete defaults.free_tier
   return defaults
 }
 
 /** Whether any limit applies at all. False for every self-hosted organization. */
 export function hasLimits(limits: OrgLimits | undefined): boolean {
   return limits?.max_connections != null || limits?.max_tokens != null || limits?.max_members != null
-    || limits?.recent_history_only === true
+    || limits?.max_tool_calls_per_week != null || limits?.recent_history_only === true
 }
 
 export async function loadOrgLimits(db: Db, orgId: string): Promise<OrgLimits | undefined> {
   const [row] = await db<OrgLimits[]>`
-    SELECT max_connections, max_tokens, max_members, recent_history_only FROM app.organizations WHERE id = ${orgId}
+    SELECT max_connections, max_tokens, max_members, max_tool_calls_per_week, recent_history_only
+    FROM app.organizations WHERE id = ${orgId}
   `
   return row
 }

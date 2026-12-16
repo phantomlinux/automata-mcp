@@ -94,8 +94,8 @@ the sync keeps retrying every two minutes. Listings say when
 the sync is behind, so Claude does not present a stale inbox as current.
 
 The mail server's replies are size-capped (1 MiB per line, literals just above
-the attachment cap) and connecting plus logging in must finish within 60
-seconds; a server that exceeds either fails that run rather than affecting
+the attachment cap, 150,000 messages per search answer) and connecting plus
+logging in must finish within 60 seconds; a server that exceeds any of these fails that run rather than affecting
 anyone else's.
 
 The sync runs in the web process and is safe with several replicas: each mailbox

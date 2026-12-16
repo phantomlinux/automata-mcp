@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RotateCwIcon } from '@lucide/vue'
+import { RotateCwIcon, SmartphoneIcon } from '@lucide/vue'
 import type { RouteLocationRaw } from 'vue-router'
 
 /**
@@ -7,7 +7,9 @@ import type { RouteLocationRaw } from 'vue-router'
  * likely causes WhatsApp's screen used to carry (#258): users who were stuck
  * did not get through by reading causes, they got through by refreshing the
  * page, or by deleting the connection and creating it again. So it offers
- * exactly those two, in that order, as buttons.
+ * exactly those two, in that order, as buttons. WhatsApp adds a third: pairing
+ * by phone-number code, for phones that refuse the QR (the panel only asks for
+ * it; the pairing screen shows the number form).
  *
  * Managers only — the panels show a QR to nobody else, and delete is refused
  * to anyone who does not manage the connection.
@@ -18,10 +20,16 @@ const props = withDefaults(defineProps<{
   kind: InstanceKind
   /** First-run setup: delete returns to its form, and refresh stays inside the run. */
   setup?: boolean
-}>(), { label: undefined, setup: false })
+  /** Offer "Link with phone number instead" (WhatsApp, while pairing by QR). */
+  phoneCode?: boolean
+}>(), { label: undefined, setup: false, phoneCode: false })
 
-/** Setup only: a reload would end the run (`welcome:active` is per page load), so the panel restarts pairing in place. */
-const emit = defineEmits<{ restart: [] }>()
+/**
+ * `restart`: setup only — a reload would end the run (`welcome:active` is per
+ * page load), so the panel restarts pairing in place.
+ * `phoneCode`: the user chose to pair by phone-number code.
+ */
+const emit = defineEmits<{ restart: [], phoneCode: [] }>()
 
 const open = defineModel<boolean>('open', { default: false })
 
@@ -81,6 +89,20 @@ const next = computed<RouteLocationRaw>(() => ({
             trigger-size="sm"
           />
         </div>
+      </li>
+      <li v-if="phoneCode" class="flex items-center justify-between gap-3">
+        <div>
+          <p class="font-medium">
+            3. Link with phone number instead
+          </p>
+          <p class="text-muted-foreground">
+            If your phone won't scan the code. Enter a code on your phone instead.
+          </p>
+        </div>
+        <Button variant="outline" size="sm" class="shrink-0" @click="emit('phoneCode')">
+          <SmartphoneIcon class="size-4" />
+          Use number
+        </Button>
       </li>
     </ol>
     <p v-if="kind === 'whatsapp'" class="mt-3 text-xs text-muted-foreground">

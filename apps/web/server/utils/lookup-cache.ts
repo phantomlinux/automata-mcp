@@ -113,6 +113,7 @@ export function staleWhileRevalidate<T>(options: StaleCacheOptions<T>) {
   const entries = new Map<string, { expiresAt: number, value: T }>()
   const inFlight = new Set<string>()
   const seeding = new Map<string, Promise<void>>()
+  const expiredInFlight = new Set<string>()
 
   function seedOnce(key: string, seed: () => Promise<T | undefined>): Promise<void> {
     let pending = seeding.get(key)
@@ -133,6 +134,12 @@ export function staleWhileRevalidate<T>(options: StaleCacheOptions<T>) {
   }
 
   function settle(key: string, loaded: T | undefined) {
+    // Expired while this refresh was running: what it read may predate the
+    // change, so the next read refreshes again rather than serving it `ttlMs`.
+    if (expiredInFlight.delete(key) && loaded !== undefined) {
+      entries.set(key, { expiresAt: 0, value: loaded })
+      return
+    }
     if (loaded === undefined) {
       const value = entries.get(key)?.value ?? options.empty
       entries.set(key, { expiresAt: Date.now() + options.retryTtlMs, value })
@@ -141,7 +148,7 @@ export function staleWhileRevalidate<T>(options: StaleCacheOptions<T>) {
     entries.set(key, { expiresAt: Date.now() + options.ttlMs, value: loaded })
   }
 
-  return async function peek(
+  async function peek(
     key: string,
     load: () => Promise<T | undefined>,
     seed?: () => Promise<T | undefined>,
@@ -166,6 +173,20 @@ export function staleWhileRevalidate<T>(options: StaleCacheOptions<T>) {
 
     return cached?.value ?? options.empty
   }
+
+  /**
+   * Mark `key`'s entry stale, keeping its value: the next read serves it and
+   * starts a refresh. For a caller that knows the source changed — a group
+   * rename asked for (`requestGroupRefresh`) — and must not wait out `ttlMs`.
+   * Per process, like the entries; other replicas notice at their own expiry.
+   */
+  function expire(key: string): void {
+    const entry = entries.get(key)
+    if (entry) entry.expiresAt = 0
+    if (inFlight.has(key)) expiredInFlight.add(key)
+  }
+
+  return Object.assign(peek, { expire })
 }
 
 /**

@@ -1,6 +1,8 @@
 export default defineKindTool({
   name: 'list-mail-folders',
   kind: 'imap',
+  category: 'read',
+  summary: 'Lists the mailbox folders.',
   title: 'List mail folders',
   description:
     'List the folders of the connected mailbox that this token may read, INBOX first, with '

@@ -50,8 +50,18 @@ export default defineMcpHandler({
     // NUXT_REDIS_URL is set, in-process otherwise. See mcp-rate-limit.ts.
     // Decoded once here and handed to both readers below.
     const body = event.method === 'POST' ? await readRawBody(event, 'utf8') : undefined
-    const throttled = await takeMcpBudget(chargesFor(auth, rpcBodyOf(body)))
+    const rpc = rpcBodyOf(body)
+    const throttled = await takeMcpBudget(chargesFor(auth, rpc))
     if (throttled) return mcpRateLimited(throttled)
+
+    // The organization's weekly tool-call limit, where it has one (hosted Free):
+    // 429 + Retry-After to Monday, never 401. After the per-minute budgets, so
+    // a request they refuse takes nothing from the week; only tools/call
+    // messages count. No limit costs nothing. See weekly-tool-calls.ts.
+    const weekly = await takeWeeklyToolCalls(
+      event, auth.instance.org, auth.limits.max_tool_calls_per_week, rpc.calls.length,
+    )
+    if (weekly) return mcpWeeklyLimitReached(weekly)
 
     // Which client this token is used from, recorded on `initialize` only and
     // never awaited past the body read. Here rather than in a tool or hook: we

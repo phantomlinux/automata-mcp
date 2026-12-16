@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowUpDownIcon, ChevronDownIcon, ChevronUpIcon, SearchIcon, UserIcon, UsersIcon } from '@lucide/vue'
+import { ArrowUpDownIcon, ChevronDownIcon, ChevronUpIcon, RefreshCwIcon, SearchIcon, UserIcon, UsersIcon } from '@lucide/vue'
 import { TELEGRAM_HISTORY_MESSAGES_PER_CHAT } from '#shared/history'
 
 /**
@@ -35,6 +35,12 @@ const props = defineProps<{
    * server refuses regardless.
    */
   moreHistory?: 'load' | 'upgrade' | 'view'
+  /**
+   * Telegram only: broadcast channels' older posts are not imported unless a
+   * manager imports one channel at a time (the bridge's `channelHistory` false).
+   * Said once at the top, beside the per-row line.
+   */
+  channelsSkipped?: boolean
 }>()
 
 const emit = defineEmits<{ 'update:open': [boolean] }>()
@@ -136,29 +142,70 @@ function historyLine(chat: ScopedChat): string | undefined {
     case 'days':
       return from ? `Synced back to ${from} (this account's history limit)` : undefined
     case 'skipped':
-      return 'Older posts are not fetched for channels'
+      return 'Older posts not imported (channels are skipped by default)'
     case 'inaccessible':
       return 'Telegram does not allow reading older history here'
   }
 }
 
+/** A broadcast channel: fetching its history is what this warns about each time. */
+function isChannel(chat: ScopedChat): boolean {
+  return props.kind === 'telegram' && chat.telegramType === 'channel'
+}
+
 /**
- * Asks the bridge for another page of this chat's history. The row is updated
- * in place — it is fetching again — rather than reloading the page, which would
- * move the row if anything arrived meanwhile.
+ * The channel waiting on the warning. Asked **every time**, one channel at a
+ * time — fetching many channels' history is the pattern Telegram restricts
+ * accounts for, so nothing here imports more than the one row confirmed.
+ */
+const warningFor = ref<ScopedChat>()
+// Apart from `warningFor`, so the title keeps its name while the dialog closes.
+const warningOpen = ref(false)
+
+function askToLoad(chat: ScopedChat) {
+  if (!isChannel(chat)) return void loadMore(chat)
+  warningFor.value = chat
+  warningOpen.value = true
+}
+
+function confirmWarning() {
+  warningOpen.value = false
+  if (warningFor.value) void loadMore(warningFor.value)
+}
+
+/**
+ * Asks the bridge for another page of this chat's history — or, for a channel
+ * skipped by default, its history at all. The row is updated in place — it is
+ * fetching again — rather than reloading the page, which would move the row if
+ * anything arrived meanwhile.
  */
 const loadingMore = ref(new Set<string>())
+/**
+ * The chat under the pointer, so its row and its history row highlight
+ * together. Set only for a chat that has a history row: a single row highlights
+ * in CSS, and setting this re-renders the whole table.
+ */
+const hovered = ref<string>()
 const { run } = useApiAction()
 
 async function loadMore(chat: ScopedChat) {
   if (loadingMore.value.has(chat.jid)) return
   loadingMore.value.add(chat.jid)
+  const importing = chat.historyStopped === 'skipped'
   const done = await run(
-    () => $fetch<{ chatId: string, count: number, limit: number }>(`/api/instances/${props.instanceId}/telegram/backfill`, { method: 'POST', body: { chatId: chat.jid } }),
-    {
-      success: `Loading up to ${perChat} more messages for ${chat.name}. They arrive over the next few minutes.`,
-      failure: 'Could not load more history',
-    },
+    () => $fetch<{ chatId: string, count: number, limit: number }>(`/api/instances/${props.instanceId}/telegram/backfill`, {
+      method: 'POST',
+      body: { chatId: chat.jid, channel: importing },
+    }),
+    importing
+      ? {
+          success: `Importing up to ${perChat} older posts from ${chat.name}. They arrive gradually, alongside the rest of this account's history.`,
+          failure: 'Could not import this channel\'s history',
+        }
+      : {
+          success: `Loading up to ${perChat} more messages for ${chat.name}. They arrive over the next few minutes.`,
+          failure: 'Could not load more history',
+        },
   )
   if (done) {
     chat.historyStopped = undefined
@@ -166,6 +213,27 @@ async function loadMore(chat: ScopedChat) {
   }
   loadingMore.value.delete(chat.jid)
 }
+/**
+ * WhatsApp groups: ask for the group's name to be looked up again — a rename
+ * otherwise shows only after the weekly refresh. The server queues it first in
+ * the account's next paced lookup and never asks WhatsApp itself, so the new
+ * name arrives later, not in this response. One pending per row here.
+ */
+const refreshing = ref(new Set<string>())
+
+async function refreshName(chat: ScopedChat) {
+  if (refreshing.value.has(chat.jid)) return
+  refreshing.value.add(chat.jid)
+  await run(
+    () => $fetch<{ queued: boolean }>(`/api/instances/${props.instanceId}/chats/refresh-name`, { method: 'POST', body: { jid: chat.jid } }),
+    {
+      success: `Asking WhatsApp for this group's current name. It shows here within 15 minutes — reopen the list to see it.`,
+      failure: 'Could not refresh the group name',
+    },
+  )
+  refreshing.value.delete(chat.jid)
+}
+
 const stamp = new Intl.DateTimeFormat(undefined, {
   day: '2-digit',
   month: 'short',
@@ -190,6 +258,10 @@ function formatLastActivity(chat: ScopedChat): string {
         <DialogDescription v-if="kind === 'telegram'">
           Every chat synced for this account — new messages as they arrive, and older
           history within this connection's sync limits.
+          <template v-if="channelsSkipped">
+            Broadcast channels are the exception: only posts that arrived after linking
+            are imported, unless you import a channel's older posts from its row.
+          </template>
         </DialogDescription>
         <DialogDescription v-else>
           Every conversation this account has recorded — the history imported at
@@ -271,76 +343,108 @@ function formatLastActivity(chat: ScopedChat): string {
             <!-- v-for and v-else cannot share an element: v-if wins the priority
                  contest and the v-else loses its adjacent branch. -->
             <template v-else>
-              <TableRow v-for="chat in table.rows.value" :key="chat.jid">
-                <TableCell class="max-w-[18rem]">
-                  <div class="flex items-center gap-3">
-                    <img
-                      v-if="chat.profilePicUrl"
-                      :src="chat.profilePicUrl"
-                      alt=""
-                      class="size-8 shrink-0 rounded-full object-cover"
-                    >
-                    <span v-else class="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
-                      <UsersIcon v-if="chat.isGroup" class="size-3.5 text-muted-foreground" />
-                      <UserIcon v-else class="size-3.5 text-muted-foreground" />
-                    </span>
-                    <div class="min-w-0">
-                      <span class="block truncate" :title="chat.name">{{ chat.name }}</span>
-                      <span v-if="historyLine(chat)" class="block text-xs text-muted-foreground">
-                        {{ historyLine(chat) }}
-                        <template v-if="chat.historyStopped === 'count'">
-                          <button
-                            v-if="moreHistory === 'load'"
-                            type="button"
-                            class="cursor-pointer underline underline-offset-2 disabled:cursor-default disabled:opacity-50"
-                            :disabled="loadingMore.has(chat.jid)"
-                            @click="loadMore(chat)"
-                          >
-                            Load {{ perChat }} more
-                          </button>
-                          <UpgradeLink v-else-if="moreHistory === 'upgrade'">
-                            to load more.
-                          </UpgradeLink>
-                        </template>
-                      </span>
-                    </div>
-                  </div>
-                </TableCell>
-
+              <template v-for="chat in table.rows.value" :key="chat.jid">
                 <!--
-                  Digits only, deliberately. Formatting a number for reading needs
-                  country-specific rules, and this app never applies those locally.
+                  A chat whose history stopped short gets a second, full-width row
+                  for that line: inside the name cell it overflowed into the next
+                  columns. The pair hovers as one and shares one bottom border.
                 -->
-                <TableCell class="tabular-nums">
-                  <template v-if="kind === 'telegram'">
-                    {{ chat.username ? `@${chat.username}` : '—' }}
-                  </template>
-                  <template v-else>
-                    <span
-                      v-if="!chat.number && chat.phoneNumber"
-                      :title="(chat.jids?.length ?? 0) > 1
-                        ? 'WhatsApp stored this person\'s messages under two ids, their privacy alias (LID) and their phone number. Both are shown here as one conversation.'
-                        : 'This chat is addressed by a WhatsApp privacy alias (LID). WhatsApp revealed this number on a message in it.'"
-                    >
-                      +{{ chat.phoneNumber }}
-                      <span class="text-xs text-muted-foreground">{{ (chat.jids?.length ?? 0) > 1 ? '2 ids' : 'via LID' }}</span>
-                    </span>
-                    <template v-else>
-                      {{ secondaryId(chat) ? `+${secondaryId(chat)}` : '—' }}
+                <TableRow
+                  :class="[historyLine(chat) && 'border-b-0', hovered === chat.jid && 'bg-muted/50']"
+                  @mouseenter="hovered = historyLine(chat) ? chat.jid : undefined"
+                  @mouseleave="hovered = undefined"
+                >
+                  <TableCell class="max-w-[18rem]">
+                    <div class="flex items-center gap-3">
+                      <img
+                        v-if="chat.profilePicUrl"
+                        :src="chat.profilePicUrl"
+                        alt=""
+                        class="size-8 shrink-0 rounded-full object-cover"
+                      >
+                      <span v-else class="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
+                        <UsersIcon v-if="chat.isGroup" class="size-3.5 text-muted-foreground" />
+                        <UserIcon v-else class="size-3.5 text-muted-foreground" />
+                      </span>
+                      <div class="min-w-0">
+                        <span class="flex items-center gap-1.5">
+                          <span class="truncate" :title="chat.name">{{ chat.name }}</span>
+                          <button
+                            v-if="kind === 'whatsapp' && chat.isGroup"
+                            type="button"
+                            class="shrink-0 cursor-pointer rounded-sm p-0.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-50"
+                            title="Refresh name — renamed in WhatsApp? Ask for the current name"
+                            aria-label="Refresh group name"
+                            :disabled="refreshing.has(chat.jid)"
+                            @click="refreshName(chat)"
+                          >
+                            <RefreshCwIcon class="size-3" :class="{ 'animate-spin': refreshing.has(chat.jid) }" />
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+                  </TableCell>
+
+                  <!--
+                    Digits only, deliberately. Formatting a number for reading needs
+                    country-specific rules, and this app never applies those locally.
+                  -->
+                  <TableCell class="tabular-nums">
+                    <template v-if="kind === 'telegram'">
+                      {{ chat.username ? `@${chat.username}` : '—' }}
                     </template>
-                  </template>
-                </TableCell>
+                    <template v-else>
+                      <span
+                        v-if="!chat.number && chat.phoneNumber"
+                        :title="(chat.jids?.length ?? 0) > 1
+                          ? 'WhatsApp stored this person\'s messages under two ids, their privacy alias (LID) and their phone number. Both are shown here as one conversation.'
+                          : 'This chat is addressed by a WhatsApp privacy alias (LID). WhatsApp revealed this number on a message in it.'"
+                      >
+                        +{{ chat.phoneNumber }}
+                        <span class="text-xs text-muted-foreground">{{ (chat.jids?.length ?? 0) > 1 ? '2 ids' : 'via LID' }}</span>
+                      </span>
+                      <template v-else>
+                        {{ secondaryId(chat) ? `+${secondaryId(chat)}` : '—' }}
+                      </template>
+                    </template>
+                  </TableCell>
 
-                <TableCell>
-                  <Badge :variant="chat.isGroup ? 'outline' : 'secondary'" class="text-[10px]">
-                    {{ chat.isGroup ? 'group' : 'contact' }}
-                  </Badge>
-                </TableCell>
+                  <TableCell>
+                    <Badge :variant="chat.isGroup ? 'outline' : 'secondary'" class="text-[10px]">
+                      {{ isChannel(chat) ? 'channel' : chat.isGroup ? 'group' : 'contact' }}
+                    </Badge>
+                  </TableCell>
 
-                <TableCell class="tabular-nums" :title="lastActivity(chat) ?? ''">
-                  {{ formatLastActivity(chat) }}
-                </TableCell>
-              </TableRow>
+                  <TableCell class="tabular-nums" :title="lastActivity(chat) ?? ''">
+                    {{ formatLastActivity(chat) }}
+                  </TableCell>
+                </TableRow>
+                <TableRow
+                  v-if="historyLine(chat)"
+                  :class="hovered === chat.jid && 'bg-muted/50'"
+                  @mouseenter="hovered = chat.jid"
+                  @mouseleave="hovered = undefined"
+                >
+                  <!-- pl lines the text up under the name, past the avatar. -->
+                  <TableCell colspan="4" class="pt-0 pl-[3.25rem] text-xs whitespace-normal text-muted-foreground">
+                    {{ historyLine(chat) }}
+                    <template v-if="chat.historyStopped === 'count' || chat.historyStopped === 'skipped'">
+                      <button
+                        v-if="moreHistory === 'load'"
+                        type="button"
+                        class="cursor-pointer underline underline-offset-2 disabled:cursor-default disabled:opacity-50"
+                        :disabled="loadingMore.has(chat.jid)"
+                        @click="askToLoad(chat)"
+                      >
+                        {{ chat.historyStopped === 'skipped' ? 'Import history' : `Load ${perChat} more` }}
+                      </button>
+                      <UpgradeLink v-else-if="moreHistory === 'upgrade'">
+                        {{ chat.historyStopped === 'skipped' ? 'to import this channel\'s history.' : 'to load more.' }}
+                      </UpgradeLink>
+                    </template>
+                  </TableCell>
+                </TableRow>
+              </template>
             </template>
           </TableBody>
         </Table>
@@ -378,6 +482,36 @@ function formatLastActivity(chat: ScopedChat): string {
           records; the rest have no messages stored, so there is nothing to list.
         </p>
       </div>
+
+      <!-- One channel per confirmation, every time: never remembered, never batched. -->
+      <AlertDialog v-model:open="warningOpen">
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {{ warningFor?.historyStopped === 'skipped' ? `Import ${warningFor?.name}'s history?` : `Load more of ${warningFor?.name}'s history?` }}
+            </AlertDialogTitle>
+            <AlertDialogDescription class="space-y-2">
+              <span class="block">
+                Fetching a channel's older posts sends many requests to Telegram from your
+                account. Telegram watches unofficial clients like this one closely, and heavy
+                history fetching can get an account restricted.<template v-if="warningFor?.historyStopped === 'skipped'">
+                  That is why channels are not imported by default.
+                </template>
+              </span>
+              <span class="block">
+                Import only the channels you need, one at a time. Up to {{ perChat }} posts
+                arrive gradually, at the same slow pace as the rest of your history.
+              </span>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction @click="confirmWarning">
+              {{ warningFor?.historyStopped === 'skipped' ? 'Import history' : 'Load more' }}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </DialogContent>
   </Dialog>
 </template>

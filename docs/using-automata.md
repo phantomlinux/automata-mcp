@@ -25,21 +25,26 @@
    **Email:** enter the IMAP server and an app password. It is proved by logging
    in before anything is saved, and headers start syncing at once (see
    [Email (IMAP) connections](imap.md)).
-4. On the connection's dashboard, press **New token**: a name, an
-   expiry (30 days, 90 days — the default — 1 year, or never) and a scope.
+4. On the connection's dashboard, press **New token** and answer one screen
+   at a time: a name and expiry (30 days, 90 days — the default — 1 year, or
+   never), what it may do, which chats, folders or tables it reaches, the send
+   disclaimer (when it can send), then a review of all of it.
 5. Add it to your AI assistant. The dialog shown when a token is created, and
-   the **How to connect** dialog, have a tab per assistant: **Claude** (Claude.ai
+   the **How to connect** dialog, have a pill per assistant: **Claude** (Claude.ai
    and Desktop: Settings → Customize → Connectors → Add → Add custom connector,
    the connection's `/mcp/<connection id>` URL, No sign-in, and an
    `Authorization: Bearer <token>` request header, or the token URL where
-   Request headers isn't offered yet; Claude Code: `claude mcp add --transport
-   http <name> <app-url>/mcp/<connection id> --header "Authorization: Bearer
-   <token>"`), **Grok Bot** and
-   **Meta Muse** (asked in a chat; the token goes into their secure key prompt,
-   sent as `Authorization: Bearer`), **ChatGPT** (Settings → Plugins → Browse Directory →
-   Add → Add Custom MCP Server, the token URL, No authentication), and **Other** (`Authorization:
-   Bearer` header first, then the token URL, the MCP Inspector). The browser remembers
-   the last tab picked, so the next token opens on it.
+   Request headers isn't offered yet), **Grok Bot** and **Meta Muse** (asked in
+   a chat; the token goes into their secure key prompt, sent as
+   `Authorization: Bearer`), **OpenAI Dots** (a ChatGPT plugin: Settings →
+   Plugins → Browse Directory → Add → Add Custom MCP Server, the token URL, No
+   authentication), **Claude Code** (`claude mcp add --transport http <name>
+   <app-url>/mcp/<connection id> --header "Authorization: Bearer <token>"`),
+   **Grok Build / Cursor** (`grok mcp add` with the same arguments, or an
+   `mcpServers` entry in `~/.cursor/mcp.json`, which Grok Build reads too) and
+   **Other** (`Authorization: Bearer` header first, then the token URL, the MCP
+   Inspector). The browser remembers the last pill picked, so the next token
+   opens on it.
    The header URL carries the connection id because Claude refuses to add a
    second connector with a URL it already has — with one shared `/mcp`, only one
    Automata connection fit in a Claude account. The token must be bound to the
@@ -127,17 +132,28 @@ comes back.
 |---|---|---|---|
 | `get-connection-status` | WhatsApp | read | Whether the account is paired and connected (`open`); `flapping` when it reads `open` but keeps reconnecting — shown as **Unstable** on the dashboard — and `stalled` when it reads `open` but its socket was found dead — shown as **Stuck**; both fixed by restarting the Evolution service, not by Reconnect; `recentHistoryOnly: true` when the account's import was partial |
 | `list-chats` | WhatsApp | read | Conversations in scope, most recently active first, with the `jid` other tools take; one person stored under both a LID and a phone number is one row listing both in `jids`, and a LID chat carries `phoneNumber` when WhatsApp has revealed it; says `hasMore` when it returned one page of several. No read/unread status — WhatsApp's read state isn't available to it |
-| `read-messages` | WhatsApp | read | One chat, newest first, 1–200 per page (default 50), optional `since` / `until`; reports `hasMore`, `nextPage`, `covered` and `totalMatching`; `recentHistoryOnly: true` when the account's import was partial |
+| `read-messages` | WhatsApp | read | One chat, newest first, 1–200 per page (default 50), optional `since` / `until`; reports `hasMore`, `nextPage`, `covered` and `totalMatching`; `recentHistoryOnly: true` when the account's import was partial. A first page without `until` also returns `cursor`: passed back as `after`, it returns only messages newer than it, oldest first, with a new `cursor` |
 | `search-messages` | WhatsApp | read | Messages containing every word of `query`, across chats in scope or one `jid`; optional date range and `fromMe`; up to 100 matches (default 20); `recentHistoryOnly: true` when the account's import was partial |
-| `send-text-message` | WhatsApp | **write** | Send text to a chat's full `jid` exactly as `list-chats` / `read-messages` return it (including `…@lid` chats), or to a phone number in international format for someone with no chat yet; bare LID digits are refused; a refusal (e.g. a number not on WhatsApp) comes back with WhatsApp's reason |
-| `send-whatsapp-image` | WhatsApp | **write** | Send one JPEG or PNG (≤ 5 MB) with an optional caption, to the same recipients as `send-text-message`; the image is `imageUrl` (a public link Automata downloads — never handed to Evolution) or `imageBase64` (≤ ~1.5 MB, the request cap) |
+| `send-text-message` | WhatsApp | **write** | Send text to a chat's full `jid` exactly as `list-chats` / `read-messages` return it (including `…@lid` chats), or to a phone number in international format for someone with no chat yet; bare LID digits are refused; a refusal (e.g. a number not on WhatsApp) comes back with WhatsApp's reason. In a group, `mentions` (member `jid`s from `get-whatsapp-group-info`, each written as `@<digits>` in the text) tags people |
+| `send-whatsapp-media` | WhatsApp | **write** | Send 1–5 files in order to the same recipients as `send-text-message`, with an optional caption (and `mentions`) under the first. Each file is a `fileUrl` (a public link Automata downloads — never handed to Evolution), `fileBase64`, or an `uploadId` from `create-upload-link`. Photos: JPEG/PNG ≤ 5 MB; documents: PDF, Word, Excel, PowerPoint, plain text/CSV/Markdown ≤ 16 MB; 32 MB per call. The type is read from the file's bytes, never its name or `content-type`. If a later file fails, the result lists what was sent (`partial`) |
+| `forward-whatsapp-message` | WhatsApp | **write** | Forward a stored message by its `sourceJid` and `messageId` to `targetJid`, media included (≤ 16 MB); both chats must be in the token's scope |
+| `send-whatsapp-image` | WhatsApp | **write**, replaced | One JPEG or PNG (≤ 5 MB) with an optional caption, from `imageUrl`, `imageBase64` or `uploadId`. Kept so tokens naming it keep working; offered only to a token that already has it — use `send-whatsapp-media` |
 | `download-whatsapp-media` | WhatsApp | read, **opt-in** | The file a message carries — photo, video, voice note, audio, document, sticker — by `jid` and message `id` from `read-messages` (which marks such messages `hasMedia`, with `mediaType`, `mimetype`, `fileName`, `fileSize`). Up to 5 MiB inline (images as images, other files embedded), up to 25 MiB as a 10-minute download link that only the same token can follow; never included in "All actions", ticked separately |
+| `get-whatsapp-group-info` | WhatsApp | read | A group's subject, description, owner, creation date, whether only admins can send or edit settings, and every member with their admin role and name where the account knows it; live from WhatsApp, so the account must be `open` |
+| `get-whatsapp-profile-picture` | WhatsApp | read | A person's or group's current profile picture as an image, or `found: false` when privacy settings hide it; fetched only from WhatsApp's own CDN |
+| `send-whatsapp-reaction` | WhatsApp | **write** | React to a message by `jid` and message `id` from `read-messages` with one emoji, or remove the reaction with an empty string; the message is looked up inside the token's chats only |
+| `send-whatsapp-poll` | WhatsApp | **write** | Send a poll (2–10 options, `selectableCount` 0 = any number) to the same recipients as `send-text-message`; votes are end-to-end encrypted and cannot be read back |
+| `send-whatsapp-location` | WhatsApp | **write** | Send a map pin (latitude, longitude, name, address) to the same recipients as `send-text-message` |
+| `mark-whatsapp-read` | WhatsApp | **write**, **opt-in** | Send read receipts (blue ticks) for received messages by `jid` and message ids from `read-messages`; messages the account sent are skipped; never included in "All actions", ticked separately |
 | `get-telegram-status` | Telegram | read | Whether the account is linked and online, who it is signed in as, and how far sync has got |
 | `list-telegram-chats` | Telegram | read | Synced chats in scope — private, groups, supergroups, channels — most recently active first, with the `chatId` other tools take; 1–200 per page (default 100) |
-| `read-telegram-messages` | Telegram | read | One chat, newest first, with the same paging envelope as `read-messages`; optional forum `topicId`; says when older history was never synced |
+| `read-telegram-messages` | Telegram | read | One chat, newest first, with the same paging envelope as `read-messages`; optional forum `topicId`; says when older history was never synced; same `cursor` / `after` as `read-messages` |
 | `search-telegram-messages` | Telegram | read | Messages containing every word of `query` (text and captions), across chats in scope or one `chatId` |
 | `send-telegram-message` | Telegram | **write** | Send plain text (≤ 4096 chars) to exactly one of `chatId` or `username` — an @username, a t.me link or a phone number |
-| `send-telegram-image` | Telegram | **write** | Send one JPEG or PNG (≤ 5 MB) as a photo with an optional caption (≤ 1024 chars), addressed like `send-telegram-message`; image as `imageUrl` or `imageBase64`, as for `send-whatsapp-image`. Needs a bridge from this release or later |
+| `send-telegram-media` | Telegram | **write** | Send 1–5 files in order, addressed like `send-telegram-message`, caption (≤ 1024 chars) under the first; files and limits as for `send-whatsapp-media` — photos as photos, the rest as documents. Documents need a bridge from this release or later |
+| `send-telegram-image` | Telegram | **write**, replaced | One JPEG or PNG (≤ 5 MB) as a photo; kept so tokens naming it keep working, offered only to a token that already has it — use `send-telegram-media` |
+| `send-telegram-poll` | Telegram | **write** | Send a native poll (question ≤ 300 chars, 2–12 options ≤ 100 chars), addressed like `send-telegram-message`; `type: "quiz"` with `correctOptionIndex` reveals the correct answer after voting and can carry an `explanation` (≤ 200 chars). Needs a bridge from this release or later |
+| `create-upload-link` | WhatsApp, Telegram | **write** | A one-time link (15 minutes, one file, sent once) to upload a file for the media sends: the user opens it in a browser and picks the file, or the client POSTs the bytes. Returns the `uploadId` the send tools take. Anyone holding the link can fill it, so it is treated like a password |
 | `download-telegram-media` | Telegram | read, **opt-in** | The file a message carries — photo, video, video note, voice, audio, sticker, document — by `chatId` and message `id` from `read-telegram-messages` (messages with a file carry `media`); same delivery as `download-whatsapp-media`: up to 5 MiB inline, up to 25 MiB as a 10-minute link only the same token can follow; ticked separately |
 | `get-mailbox-status` | Email | read | Which mailbox, whether its sync works, when it last ran, and which folders are still backfilling |
 | `list-mail-folders` | Email | read | Folders in scope with synced and unread counts; skipped folders (All Mail, Junk, Trash) marked `synced: false` |
@@ -151,6 +167,9 @@ comes back.
 | `describe-table` | Postgres | read | Columns, keys, constraints, indexes and comments for one table |
 | `run-query` | Postgres | read | One `SELECT` / `WITH` / `VALUES` / `TABLE` in a read-only transaction; pages of `maxRows` rows (≤ 1000, default 200) walked with `page`; cells clipped at 2000 chars unless `fullValues`; 10 s timeout by default, 120 s max, and the query is cancelled on the database if the client disconnects first; `explain: true` returns the query plan instead, without running it |
 | `run-statement` | Postgres | **write, destructive** | One `INSERT` / `UPDATE` / `DELETE` / `MERGE`; rolled back whole if it would change more than `maxRows` (default 100, no ceiling); no `WHERE` refused without `allowWholeTable`; 15 s timeout by default, 60 s max |
+| `analyze-db-health` | Postgres | read | Fixed health checks with a severity: `indexes` (invalid, duplicate, never used since `statsSince`), `wraparound`, `sequences` near their maximum, `cache` hit ratio. Per-table findings cover only the tables in scope; a check the role lacks rights for reports unavailable |
+| `get-top-queries` | Postgres | read | The costliest statements from `pg_stat_statements`, by `total_time`, `mean_time` or `resources`; up to 50. Covers every query on the database, so only a token with **all tables** has it. Without the extension it answers with the setup steps ([postgres.md](postgres.md#diagnostics)) |
+| `explain-analyze` | Postgres | read, **opt-in** | **Runs** one read query and returns its plan with real timings, row counts and buffer use; same guards as `run-query`, writes refused; 10 s timeout by default (0.5–30 s). Costs what the query costs — `run-query` with `explain: true` shows the plan without running it |
 
 `read-messages` and `search-messages` leave reactions out unless called with
 `includeReactions: true`, and say so with `reactionsExcluded`.
@@ -180,8 +199,9 @@ Limits and options worth knowing:
 - `run-query` and `run-statement` take a `sql` of at most 20 000 characters.
 - Requests are rate-limited per minute: by default 120 per token, 600 per
   organization, and 30 costly calls per connection (`search-messages`,
-  `search-telegram-messages`, `search-emails` with `text`, and `run-query`
-  without `explain`). Requests are otherwise unlimited. A request over a budget gets
+  `search-telegram-messages`, `search-emails` with `text`, `run-query`
+  without `explain`, `explain-analyze`, the media sends, `forward-whatsapp-message`
+  and the media downloads). Requests are otherwise unlimited. A request over a budget gets
   **429** with `Retry-After`. The token stays valid, so wait and retry. See
   [self-hosting.md](self-hosting.md#mcp-rate-limits) to change the numbers.
 
@@ -191,12 +211,20 @@ A token is narrowed on independent axes, set when it is created and editable fro
 the connection's dashboard. Which axes appear depends on the kind:
 
 - **Actions** (every kind) — all tools, or a chosen few, listed from the
-  connection's own kind. Enforced by refusing to register the others for that
-  request, so a tool outside scope is not merely hidden from the tool list:
-  calling it fails. A new Postgres or Email token starts read-only — the read
-  tools ticked, `run-statement` or `create-email-draft` not. **Media downloads**
-  (`download-whatsapp-media`, `download-telegram-media`) are opt-in: never included in "All actions", so no token
-  gains them on an upgrade; tick them under *Opt-in actions* in either mode.
+  connection's own kind and grouped by what they do (status, read, search,
+  send, files, write, diagnostics), under presets: *Read only*, *Read and send*
+  (WhatsApp and Telegram), *Everything*, or *Custom*. Enforced by refusing to
+  register the others for that request, so a tool outside scope is not merely
+  hidden from the tool list: calling it fails. A new Postgres or Email token
+  starts read-only — the read tools ticked, `run-statement` or
+  `create-email-draft` not. **Opt-in actions** (`download-whatsapp-media`,
+  `download-telegram-media`, `mark-whatsapp-read`, `explain-analyze`) are never
+  included in *Everything* nor ticked by a preset, so no token gains one on an
+  upgrade; tick each in its group. `get-top-queries` needs *all tables* as well.
+- **Sending** (WhatsApp and Telegram, while the token can send) — the
+  disclaimer appended to every message, caption, forward and poll question the
+  token sends; reactions carry none. On for new tokens ("Sent using Automata",
+  editable); turn it off here.
 - **Chats** (WhatsApp and Telegram) — all conversations, or an allowlist. `list-chats` returns
   only allowed conversations; `read-messages` and `send-text-message` refuse
   anything else, naming the chat so the assistant can explain why.
@@ -231,8 +259,9 @@ before it is accepted.
 
 Scope is read fresh on every request, so **editing a token's scope takes effect
 immediately and does not reissue it**. The connector already configured in Claude
-keeps working; only what it can reach changes. The same **Edit** dialog renames
-the token, which likewise leaves the connector untouched.
+keeps working; only what it can reach changes. **Edit** opens on the review
+screen, with a **Change** link beside each answer; it also renames the token,
+which likewise leaves the connector untouched.
 
 A scoped send refuses when it cannot verify the recipient — if the account is
 disconnected, the message is not sent rather than sent unchecked.

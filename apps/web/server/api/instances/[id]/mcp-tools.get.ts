@@ -44,10 +44,11 @@ export default defineEventHandler(async (event) => {
       .map(tool => ({
         name: tool.name!,
         title: tool.title || tool.name!,
-        description: tool.description || '',
         readOnly: tool.annotations?.readOnlyHint === true,
         // Not covered by "All actions"; granted only when ticked by name.
         optIn: isOptInTool(tool.name!),
+        // Present for every tool `toolServesKind` let through: one call registers both.
+        ...toolListing(tool.name!)!,
       }))
       .sort((a, b) => Number(b.readOnly) - Number(a.readOnly) || a.title.localeCompare(b.title)),
   }

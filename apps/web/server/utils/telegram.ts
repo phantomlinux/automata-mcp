@@ -1,7 +1,9 @@
+import { z } from 'zod'
 import type { AppInstance } from './app-db'
 import type { McpAuth } from './mcp-auth'
 import { assertChatAllowed, type McpScope } from './mcp-scope'
-import type { SendImage } from './send-image'
+import type { SendFile } from './send-file'
+import type { TelegramPollInput } from './telegram-poll'
 import { findTelegramBridge, newSessionTelegramBridge, parseTelegramBridges, type DeploymentTelegramBridge } from './telegram-bridges'
 import { assertNever, type ConnectionState } from '#shared/connection'
 
@@ -177,9 +179,10 @@ export type BridgeSessionState = {
    * `backfillDays` is how far back the session's backfill reaches. Absent from a
    * bridge older than per-session caps, which is how `startTelegramPairing`
    * tells that a cap it needs would be ignored. `pendingBackfill` is absent
-   * whenever `stats` is.
+   * whenever `stats` is. `channelHistory`: whether broadcast channels' older
+   * posts are fetched without being asked; absent from an older bridge.
    */
-  sync: { backfilling: boolean, pausedUntil?: string, dialogsSyncedAt?: string, pendingBackfill?: number, backfillDays?: number }
+  sync: { backfilling: boolean, pausedUntil?: string, dialogsSyncedAt?: string, pendingBackfill?: number, backfillDays?: number, channelHistory?: boolean }
 }
 
 /**
@@ -290,16 +293,28 @@ export function createTelegramBridge(creds: TelegramCredentials) {
     logout: () => client<BridgeSessionState>(`${session}/logout`, { method: 'POST', timeout: BRIDGE_SESSION_WIPE_DEADLINE_MS }),
     resolve: (query: string) => client<BridgeResolved>(`${session}/resolve`, { method: 'POST', body: { query } }),
     // More older history for one chat whose backfill stopped at its message
-    // count. The bridge stores it and fetches at backfill's own pace.
-    backfill: (chatId: string) => client<BridgeBackfill>(`${session}/backfill`, { method: 'POST', body: { chatId } }),
+    // count — or, with `channel`, a broadcast channel's history the owner opted
+    // in to. The bridge stores it and fetches at backfill's own pace.
+    backfill: (chatId: string, channel: boolean) => client<BridgeBackfill>(`${session}/backfill`, { method: 'POST', body: { chatId, channel } }),
     send: (chatId: string, text: string) => client<BridgeSent>(`${session}/send`, { method: 'POST', body: { chatId, text } }),
+    sendPoll: (chatId: string, poll: TelegramPollInput) => client<BridgeSent>(`${session}/send-poll`, {
+      method: 'POST',
+      body: { chatId, ...poll },
+    }),
     // One photo as base64 in JSON, like every other bridge route; the bridge
-    // caps this route's body to fit `MAX_SEND_IMAGE_BYTES`. Longer deadline:
+    // caps this route's body to fit `MAX_SEND_PHOTO_BYTES`. Longer deadline:
     // the bridge answers only once Telegram has the upload.
-    sendPhoto: (chatId: string, image: SendImage, caption: string) => client<BridgeSent>(`${session}/send-photo`, {
+    sendPhoto: (chatId: string, image: SendFile, caption: string) => client<BridgeSent>(`${session}/send-photo`, {
       method: 'POST',
       body: { chatId, caption, mimeType: image.mimeType, image: image.bytes.toString('base64') },
       timeout: 90_000,
+    }),
+    // One document (PDF, Office, text), same shape; the bridge caps the body
+    // to fit `MAX_SEND_FILE_BYTES`. Older bridge = router 404 (no `code`).
+    sendDocument: (chatId: string, file: SendFile, caption: string) => client<BridgeSent>(`${session}/send-document`, {
+      method: 'POST',
+      body: { chatId, caption, fileName: file.fileName, mimeType: file.mimeType, file: file.bytes.toString('base64') },
+      timeout: 120_000,
     }),
     // The file as a byte stream, never read here: callers pipe it or read it
     // capped (telegram-media.ts). Metadata comes in the bridge's x-media-* headers.
@@ -368,6 +383,20 @@ export function isBridgeRouteMissing(error: unknown): boolean {
     && (error as { data?: { code?: unknown } } | undefined)?.data?.code === undefined
 }
 
+/**
+ * A bridge older than the route the app called (`isBridgeRouteMissing`) =
+ * 503 naming the update, logged; anything else returns for the caller to relay.
+ * `action` reads after "too old to" ("send polls").
+ */
+export function refuseIfBridgeTooOld(error: unknown, action: string, sends: boolean): void {
+  if (!isBridgeRouteMissing(error)) return
+  console.error(`[telegram] the Telegram bridge cannot ${action}: it has no route for it and needs updating`)
+  throw createError({
+    statusCode: 503,
+    message: `This connection's Telegram bridge is too old to ${action}; it needs updating.${sends ? ' Nothing was sent.' : ''}`,
+  })
+}
+
 /** Written for whoever can act on it, which is whoever runs the bridge. */
 export function telegramNotConfiguredMessage(action?: string): string {
   return `${action ? `Could not ${action}: ` : ''}Telegram is not set up on this deployment yet. `
@@ -415,6 +444,17 @@ export async function deploymentBridgeReadiness(): Promise<BridgeReadiness> {
  * for the browser and pass through unchanged.
  */
 /**
+ * Every Telegram send tool's recipient: exactly one of the two, which
+ * `resolveTelegramSendTarget` enforces (zod can't say "one of" in a flat shape).
+ */
+export const telegramRecipientSchema = {
+  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id written as a string of digits').optional()
+    .describe('Chat id from list-telegram-chats, as a string'),
+  username: z.string().min(1).max(64).optional()
+    .describe('Instead of chatId: a public @username, a t.me link, or a phone number'),
+}
+
+/**
  * The chat a send goes to, checked against the token's scope. A username is
  * resolved through the bridge **before** the check, so a scoped token cannot
  * reach by name a chat it could not reach by id; a bridge that cannot answer
@@ -424,8 +464,11 @@ export async function resolveTelegramSendTarget(
   bridge: TelegramBridge,
   scope: McpScope,
   recipient: { chatId?: string, username?: string },
-  what: 'message' | 'image',
+  what: 'message' | 'image' | 'file' | 'poll',
 ): Promise<string> {
+  if (Boolean(recipient.chatId) === Boolean(recipient.username)) {
+    throw createError({ statusCode: 400, message: 'Pass exactly one of `chatId` or `username`.' })
+  }
   let target: string
   if (recipient.chatId) {
     target = recipient.chatId
@@ -485,8 +528,10 @@ export type TelegramStatus = {
   /**
    * `historyDays`: how far back this account's history is fetched, in days.
    * Absent from an older bridge. `pendingBackfill` is absent whenever `stats` is.
+   * `channelHistory`: false = broadcast channels' older posts are not imported
+   * unless asked for one channel at a time; absent from an older bridge.
    */
-  sync?: { backfilling: boolean, pendingBackfill?: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number }
+  sync?: { backfilling: boolean, pendingBackfill?: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number, channelHistory?: boolean }
 }
 
 /** `TelegramStatus` without counts — what health checks read. */
@@ -556,6 +601,7 @@ async function readTelegramStatus(instance: AppInstance, counts: BridgeCounts): 
       ...(bridge.sync.dialogsSyncedAt && { dialogsSyncedAt: bridge.sync.dialogsSyncedAt }),
       ...(bridge.sync.pausedUntil && { pausedUntil: bridge.sync.pausedUntil }),
       ...(typeof bridge.sync.backfillDays === 'number' && { historyDays: bridge.sync.backfillDays }),
+      ...(typeof bridge.sync.channelHistory === 'boolean' && { channelHistory: bridge.sync.channelHistory }),
     },
   }
 }

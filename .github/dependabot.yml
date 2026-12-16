@@ -1,0 +1,12 @@
+# GitHub Actions only: the workflows pin actions to commit SHAs, and this is
+# what moves those pins. Container images and npm packages are bumped by hand,
+# since several of them need re-checks described in CLAUDE.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

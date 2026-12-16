@@ -22,6 +22,8 @@ const INLINE_IMAGE = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/web
 export default defineKindTool({
   name: 'get-email-attachment',
   kind: 'imap',
+  category: 'media',
+  summary: 'Opens one attachment of an email.',
   title: 'Get email attachment',
   description:
     'Fetch one attachment of an email: an `emailId` from list-emails, search-emails or '

@@ -69,7 +69,10 @@ export interface BackfillChat {
   access_hash: string | null
   backfill_cursor: string | null
   backfill_count: number
-  /** Raised by `extendBackfill`; null = the deployment's per-chat setting. */
+  /**
+   * Raised by `extendBackfill`; null = the deployment's per-chat setting. Set on
+   * a broadcast channel = its owner opted in to its history.
+   */
   backfill_limit: number | null
 }
 
@@ -490,15 +493,19 @@ export class SyncStore {
 
   /**
    * Let a chat whose backfill stopped at its message count fetch `more` older
-   * messages, from where it stopped (the cursor is kept).
+   * messages, from where it stopped (the cursor is kept). With `channel`, also a
+   * broadcast channel that was `skipped`: the owner opted in to that one
+   * channel's history, and the `backfill_limit` this sets is what lets
+   * `backfillPage` fetch it past `TELEGRAM_BACKFILL_BROADCAST`.
    *
-   * Only a chat stopped by `count`: one still fetching has nothing to extend,
-   * and `days`, `start`, `skipped` and `inaccessible` are not lifted by fetching
-   * more — the day limit in particular is the plan's, and stays. Conditional on
-   * the stop in the same statement, so two requests racing extend once. Answers
-   * the chat's state either way; `extended` says whether this call did it.
+   * Only a chat stopped by `count` (or `skipped`, with `channel`): one still
+   * fetching has nothing to extend, and `days`, `start` and `inaccessible` are
+   * not lifted by fetching more — the day limit in particular is the plan's, and
+   * stays. Conditional on the stop in the same statement, so two requests racing
+   * extend once. Answers the chat's state either way; `extended` says whether
+   * this call did it.
    */
-  async extendBackfill(chatId: string, more: number): Promise<{
+  async extendBackfill(chatId: string, more: number, channel: boolean): Promise<{
     extended: boolean
     stopped: BackfillStop | null
     count: number
@@ -508,7 +515,8 @@ export class SyncStore {
       const [updated] = await this.sql<{ backfill_stopped: BackfillStop | null, backfill_count: number, backfill_limit: number | null }[]>`
         UPDATE chats SET backfill_limit = backfill_count + ${more}, backfill_stopped = NULL,
           backfill_complete = false, updated_at = now()
-        WHERE session_id = ${this.sessionId} AND chat_id = ${chatId} AND backfill_stopped = 'count'
+        WHERE session_id = ${this.sessionId} AND chat_id = ${chatId}
+          AND (backfill_stopped = 'count' OR (${channel}::boolean AND backfill_stopped = 'skipped'))
         RETURNING backfill_stopped, backfill_count, backfill_limit`
       if (updated) {
         return { extended: true, stopped: updated.backfill_stopped, count: updated.backfill_count, limit: updated.backfill_limit }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { startAuthentication } from '@simplewebauthn/browser'
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser'
+import { Loader2Icon } from '@lucide/vue'
 
 /**
  * Two steps on one page. The password step signs in an account with no second
@@ -21,16 +22,27 @@ const error = ref('')
 const busy = ref(false)
 
 // Hide "Create one" where it would lead to a page saying sign-up is closed.
-const { data: signupPolicy } = await useFetch<{ selfSignup: 'open' | 'code' | 'closed' }>('/api/auth/signup-policy')
+const { data: signupPolicy } = await useSignupPolicy()
 
 const step = ref<'password' | 'factor'>('password')
 const methods = ref<Method[]>([])
 const method = ref<Method>('totp')
 const code = ref('')
+// Set once the credentials checked out: from here the page only waits for the
+// session and the next page, so the form stays locked and says so rather than
+// looking idle while the connection list loads.
+const leaving = ref(false)
 
 async function finish() {
-  await refresh()
-  await navigateTo('/instances')
+  leaving.value = true
+  try {
+    await refresh()
+    await navigateTo('/instances')
+  }
+  catch (err) {
+    leaving.value = false
+    throw err
+  }
 }
 
 function errorCode(err: unknown): string | undefined {
@@ -151,8 +163,9 @@ function choose(next: Method) {
         {{ error }}
       </p>
 
-      <Button type="submit" class="w-full" :disabled="busy">
-        {{ busy ? 'Signing in…' : 'Sign in' }}
+      <Button type="submit" class="w-full" :disabled="busy || leaving">
+        <Loader2Icon v-if="busy || leaving" class="size-4 animate-spin" />
+        {{ leaving ? 'Loading your connections…' : busy ? 'Signing in…' : 'Sign in' }}
       </Button>
     </form>
 
@@ -161,8 +174,9 @@ function choose(next: Method) {
         <p class="text-sm">
           Use the passkey or security key you added to this account.
         </p>
-        <Button type="button" class="w-full" :disabled="busy" @click="usePasskey">
-          {{ busy ? 'Waiting for passkey…' : 'Use passkey' }}
+        <Button type="button" class="w-full" :disabled="busy || leaving" @click="usePasskey">
+          <Loader2Icon v-if="busy || leaving" class="size-4 animate-spin" />
+          {{ leaving ? 'Loading your connections…' : busy ? 'Waiting for passkey…' : 'Use passkey' }}
         </Button>
       </div>
 
@@ -182,8 +196,9 @@ function choose(next: Method) {
             Each recovery code works once.
           </p>
         </div>
-        <Button type="submit" class="w-full" :disabled="busy || !code.trim()">
-          {{ busy ? 'Checking…' : 'Verify' }}
+        <Button type="submit" class="w-full" :disabled="busy || leaving || !code.trim()">
+          <Loader2Icon v-if="busy || leaving" class="size-4 animate-spin" />
+          {{ leaving ? 'Loading your connections…' : busy ? 'Checking…' : 'Verify' }}
         </Button>
       </form>
 

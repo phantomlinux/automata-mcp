@@ -358,7 +358,16 @@ interface GroupMember {
   /** Local parts, deduplicated. Never empty. */
   identities: string[]
   name?: string
+  /** The participant's id exactly as WhatsApp gave it (`…@lid` or `…@s.whatsapp.net`): what a mention names. */
+  jid?: string
+  /** The same person's phone-number JID, when WhatsApp revealed it beside a LID. */
+  phoneJid?: string
+  /** `admin` or `superadmin` (the group's creator); absent for ordinary members. */
+  admin?: 'admin' | 'superadmin'
 }
+
+/** A person JID as WhatsApp writes one. Validates, never builds ("never normalise JIDs locally"). */
+const PERSON_JID = /^\d+(?::\d+)?@(?:lid|s\.whatsapp\.net)$/
 
 interface Membership {
   members: readonly GroupMember[]
@@ -414,11 +423,37 @@ async function fetchParticipants(
         .map(candidate => typeof candidate === 'string' ? candidate.trim() : undefined)
         .find(candidate => candidate && !identities.includes(candidate) && !looksLikeIdentifier(candidate))
 
-      members.push(name ? { identities, name } : { identities })
+      const jid = [row.id, row.jid, row.lid].find((value): value is string => typeof value === 'string' && PERSON_JID.test(value))
+      const phoneJid = [row.phoneNumber, row.jid].find((value): value is string => typeof value === 'string' && PERSON_JID.test(value) && value.endsWith('@s.whatsapp.net'))
+      const admin = row.admin === 'admin' || row.admin === 'superadmin' ? row.admin : undefined
+
+      members.push({
+        identities,
+        ...(name && { name }),
+        ...(jid && { jid }),
+        ...(phoneJid && phoneJid !== jid && { phoneJid }),
+        ...(admin && { admin }),
+      })
     }
 
     return { members, rows: rows.length }
   })
+}
+
+/**
+ * One group's members, from the same cached read the name directory uses
+ * (`fetchParticipants`: 5 minutes, stale on failure), so listing a group's
+ * members for mentions costs WhatsApp nothing the reads would not have spent.
+ * `failed` when Evolution could not answer and nothing was cached — usually a
+ * disconnected account.
+ */
+export async function groupMembers(
+  instance: AppInstance,
+  evolution: EvolutionClient,
+  groupJid: string,
+): Promise<{ members: readonly GroupMember[], failed: boolean }> {
+  const membership = await fetchParticipants(instance, evolution, groupJid)
+  return { members: membership.members, failed: membership.failed === true }
 }
 
 /**
@@ -438,6 +473,7 @@ interface EvolutionParticipantRow {
   notify?: string
   pushName?: string
   verifiedName?: string
+  admin?: string | null
 }
 
 interface EvolutionParticipantsResponse {

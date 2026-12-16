@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url'
 import {
   accountDeletedNoticeEmail, alreadyRegisteredEmail, emailChangedNoticeEmail, emailChangeVerificationEmail,
   invitationEmail, invitedSignupVerificationEmail, passwordChangedNoticeEmail,
-  passwordResetEmail, signupVerificationEmail, tokenRequestEmail,
+  passwordResetEmail, signupVerificationEmail, tokenRequestEmail, toolCallsLimitReachedEmail,
+  toolCallsNearLimitEmail,
 } from '../server/emails/account.ts'
 import { COMPANY_ADDRESS, HOSTED_CONTACT_URL, maskEmail } from '../server/emails/layout.ts'
 
@@ -31,6 +32,7 @@ const VERIFY_TTL = 30 * 60 * 1000
 const INVITE_TTL = 14 * 24 * 60 * 60 * 1000
 const RESET_TTL = 30 * 60 * 1000
 const changedAt = new Date('2026-11-07T22:02:00Z')
+const resetsAt = new Date('2026-12-14T00:00:00Z')
 const link = brand => `${brand.appUrl}/verify-email?token=SAMPLE-link-token`
 const resetLink = brand => `${brand.appUrl}/reset-password?token=SAMPLE-link-token`
 
@@ -55,6 +57,9 @@ const cases = {
   '8-token-request': tokenRequestEmail({ requesterName: 'Sam Lee', requesterEmail: 'sam@example.com', orgName: 'Acme', connectionName: 'Sales WhatsApp', tokenLabel: 'Claude desktop', url: `${hosted.appUrl}/instances/SAMPLE-id` }, hosted),
   '8-token-request-no-app-url': tokenRequestEmail({ requesterName: '', requesterEmail: 'sam@example.com', orgName: 'Acme', connectionName: 'Sales WhatsApp', tokenLabel: 'Claude desktop' }, noAppUrl),
   '9-account-deleted-notice': accountDeletedNoticeEmail({ email: 'person@example.com', deletedAt: changedAt, orgDeleted: true }, hosted),
+  '10a-tool-calls-near-limit': toolCallsNearLimitEmail({ orgName: 'Acme', used: 8000, limit: 10000, resetsAt, url: `${hosted.appUrl}/billing` }, hosted),
+  '10a-tool-calls-near-limit-no-app-url': toolCallsNearLimitEmail({ orgName: '', used: 8000, limit: 10000, resetsAt }, noAppUrl),
+  '10b-tool-calls-limit-reached': toolCallsLimitReachedEmail({ orgName: 'Acme', used: 10000, limit: 10000, resetsAt, url: `${hosted.appUrl}/billing` }, hosted),
   '9-account-deleted-notice-self-hosted': accountDeletedNoticeEmail({ email: 'person@example.com', deletedAt: changedAt, orgDeleted: false }, selfHosted),
 }
 
@@ -116,8 +121,9 @@ for (const [name, mail] of Object.entries(cases)) {
         // A button is `Label: url`; a link inside a sentence is `text <url>`.
         const want = line.replace(/^\s+/, '').replace(/^(.*): (https?:\/\/\S+)$/, '$1').replace(/ <https?:\/\/[^>\s]+>/g, '').trim()
         if (!want || want === '---' || want === '--') continue
-        // `Current: old@example.com` is two cells in the HTML.
-        for (const piece of want.split(/: (?=\S+@|\d{1,2} \w{3} \d{4})/)) {
+        // `Current: old@example.com` is two cells in the HTML, as are a count
+        // (`Used this week: 8,000 of 10,000`) and a weekday-led date.
+        for (const piece of want.split(/: (?=\S+@|\d{1,2} \w{3} \d{4}|[\d,]+ of [\d,]+$|\w+day, \d{1,2} \w{3} \d{4})/)) {
           assert.ok(html.includes(piece.toLowerCase()), `text line not in the HTML: ${piece}`)
         }
       }
@@ -150,6 +156,8 @@ test('user-typed names are escaped in the HTML and kept to one line in headers',
     invitationEmail({ inviterName, orgName, role: 'member', email: 'a"b@example.com', url: 'https://x.test/invite/waorg_1?a=1&b="2"', expiresInMs: INVITE_TTL }, hosted),
     invitedSignupVerificationEmail({ code: '123456', url: 'https://x.test/v?t=1&u=2', expiresInMs: VERIFY_TTL, orgName, role: 'member' }, hosted),
     tokenRequestEmail({ requesterName: inviterName, requesterEmail: 'a"b@example.com', orgName, connectionName: orgName, tokenLabel: inviterName, url: 'https://x.test/instances/1?a=1&b="2"' }, hosted),
+    toolCallsNearLimitEmail({ orgName, used: 8000, limit: 10000, resetsAt, url: 'https://x.test/billing?a=1&b="2"' }, hosted),
+    toolCallsLimitReachedEmail({ orgName, used: 10000, limit: 10000, resetsAt, url: 'https://x.test/billing?a=1&b="2"' }, hosted),
   ]
   for (const mail of mails) {
     assert.ok(!/[\r\n]/.test(mail.subject), mail.subject)
@@ -167,6 +175,16 @@ test('token request: button only with an app URL', () => {
   assert.ok(cases['8-token-request'].html.includes('href="https://mcp.getautomata.app/instances/SAMPLE-id"'))
   assert.ok(!cases['8-token-request-no-app-url'].html.includes('href='))
   assert.ok(cases['8-token-request-no-app-url'].subject.startsWith('A colleague asked'))
+})
+
+test('weekly limit notices: numbers, reset time, Billing button only with an app URL', () => {
+  const near = cases['10a-tool-calls-near-limit']
+  assert.ok(near.subject.includes('8,000 of its 10,000'))
+  assert.ok(near.text.includes('Monday, '))
+  assert.ok(near.html.includes('href="https://mcp.getautomata.app/billing"'))
+  assert.ok(!cases['10a-tool-calls-near-limit-no-app-url'].html.includes('href='))
+  assert.ok(cases['10a-tool-calls-near-limit-no-app-url'].subject.startsWith('your organization has used'))
+  assert.ok(cases['10b-tool-calls-limit-reached'].subject.includes('reached its 10,000'))
 })
 
 test('email-changed notice masks the new address', () => {

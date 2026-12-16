@@ -25,6 +25,22 @@
 export type InstanceKind = 'whatsapp' | 'postgres' | 'telegram' | 'imap'
 
 /**
+ * Every kind, as a record so a new kind fails to compile here until it is
+ * listed — `parseInstanceKind` would otherwise refuse it silently.
+ */
+const KNOWN_KINDS: Record<InstanceKind, true> = {
+  whatsapp: true,
+  postgres: true,
+  telegram: true,
+  imap: true,
+}
+
+/** `value` as a kind this build knows, or undefined. The one string → kind parser, for both surfaces. */
+export function parseInstanceKind(value: unknown): InstanceKind | undefined {
+  return typeof value === 'string' && Object.hasOwn(KNOWN_KINDS, value) ? value as InstanceKind : undefined
+}
+
+/**
  * What sort of thing a kind is.
  *
  * Several branches in both surfaces are not really per-kind at all — they are

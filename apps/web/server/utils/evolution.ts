@@ -245,7 +245,7 @@ export function relayEvolutionSendError(error: unknown, number: string, instance
     }
 
     const texts = entries.filter((e): e is string => typeof e === 'string' && e.trim() !== '')
-    if (namesDeadSocket(texts) || texts.some(t => /timed out/i.test(t))) {
+    if (namesDeadSocket(texts) || namesMissingSocket(texts) || texts.some(t => /timed out/i.test(t))) {
       console.error(`[evolution] send on connection ${instanceId} failed: WhatsApp socket not connected`)
       // The evidence a dead socket under a live `open` leaves (#205) — the
       // status read turns it into `stalled`. Not on `Timed Out`, which a

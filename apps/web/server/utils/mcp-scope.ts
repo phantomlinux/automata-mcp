@@ -1,6 +1,7 @@
 import type { H3Event } from 'h3'
 import type { AppInstance } from './app-db'
 import type { McpAuth } from './mcp-auth'
+import { parseInstanceKind } from '#shared/connection'
 import type { InstanceKind } from '#shared/connection'
 import type { LidLinks } from './whatsapp-identity'
 import { canonicalJid, lidLinks, linkedJidOf, phoneNumberOf } from './whatsapp-identity'
@@ -39,17 +40,10 @@ export type { InstanceKind }
  * cannot interpret.
  */
 export function instanceKind(instance: Pick<AppInstance, 'kind'>): InstanceKind {
-  const kind = instance.kind as string | undefined
-  switch (kind) {
-    case 'whatsapp':
-    case 'postgres':
-    case 'telegram':
-    case 'imap':
-      return kind
-    default:
-      console.error(`[kind] connection kind ${JSON.stringify(kind)} is not supported by this build`)
-      throw createError({ statusCode: 500, statusMessage: 'Unsupported connection kind' })
-  }
+  const kind = parseInstanceKind(instance.kind)
+  if (kind) return kind
+  console.error(`[kind] connection kind ${JSON.stringify(instance.kind)} is not supported by this build`)
+  throw createError({ statusCode: 500, statusMessage: 'Unsupported connection kind' })
 }
 
 /**

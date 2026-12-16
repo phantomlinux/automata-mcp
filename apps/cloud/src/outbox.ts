@@ -240,8 +240,9 @@ export async function consumeAnalyticsErasureEvents(sql: Sql, erasure: Analytics
   if (!erasure.configured || erasure.paused) return 0
 
   const from = await readCursor(sql, ANALYTICS_ERASURE_CONSUMER, 'oldest')
-  const events = await sql<CrmEventRow[]>`
-    SELECT id::text AS id, type, org, user_id, payload FROM app.hosted_events
+  // No payload: erasure needs only who, and the backlog is mostly usage rollups.
+  const events = await sql<Omit<CrmEventRow, 'payload'>[]>`
+    SELECT id::text AS id, type, org, user_id FROM app.hosted_events
     WHERE id > ${from.toString()}
     ORDER BY id LIMIT ${BATCH}
   `

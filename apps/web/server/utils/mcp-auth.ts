@@ -31,9 +31,10 @@ interface McpAuthBase {
   /**
    * The holder's organization's connection and token limits, read on the same
    * query as everything else here. Both undefined — every self-hosted
-   * organization — means unlimited. Enforced by `mcpLimitRefusal`.
+   * organization — means unlimited. Enforced by `mcpLimitRefusal`;
+   * `max_tool_calls_per_week` by `takeWeeklyToolCalls` (weekly-tool-calls.ts).
    */
-  limits: Pick<OrgLimits, 'max_connections' | 'max_tokens'>
+  limits: Pick<OrgLimits, 'max_connections' | 'max_tokens' | 'max_tool_calls_per_week'>
   /**
    * The line the send tools append to every message, chosen by an admin when
    * the token was minted or edited. Read with everything else, so a change
@@ -81,6 +82,7 @@ interface McpTokenFacts extends Pick<AppMcpToken,
   member_org?: string
   max_connections?: number
   max_tokens?: number
+  max_tool_calls_per_week?: number
   record_tool_calls?: boolean
   tool_calls_required?: boolean
   assigned: boolean
@@ -283,7 +285,7 @@ async function loadTokenFacts(
            t.send_disclaimer, t.requested_at, t.approved_at,
            u.email AS user_email, u.name AS user_name,
            m.role AS member_role, m.org AS member_org,
-           o.max_connections, o.max_tokens,
+           o.max_connections, o.max_tokens, o.max_tool_calls_per_week,
            o.record_tool_calls, o.tool_calls_required,
            EXISTS (
              SELECT 1 FROM app.instance_assignments a
@@ -363,7 +365,11 @@ function authorizeTokenFacts(record: McpTokenFacts, instance: AppInstance | unde
     tokenId: record.id,
     scope: scopeFromRecord(record),
     sendDisclaimer: record.send_disclaimer || undefined,
-    limits: { max_connections: record.max_connections, max_tokens: record.max_tokens },
+    limits: {
+      max_connections: record.max_connections,
+      max_tokens: record.max_tokens,
+      max_tool_calls_per_week: record.max_tool_calls_per_week,
+    },
     recordToolCalls: telemetryOn(record),
   }
 

@@ -5,7 +5,7 @@ import { digestsEqual, hashKey, mintKey, seal, sessionContext, unseal, webhookCo
 import type { Sql } from './db.ts'
 import { HttpError, describeError, telegramNotConfigured } from './http-error.ts'
 import { SessionLocks } from './locks.ts'
-import { type MediaInfo, formatBytes, mediaInfoOf } from './media.ts'
+import { type MediaInfo, downloadLocationOf, formatBytes, isFileReferenceError, mediaInfoOf } from './media.ts'
 import { chatRow, entityId, inputPeerFor, markedId, usersOf } from './sync/convert.ts'
 import { type BackfillStop, type ChatListing, SyncStore } from './sync/store.ts'
 import { type BackfillOptions, SessionSync, type SyncStatus, heapMb } from './sync/syncer.ts'
@@ -71,7 +71,26 @@ export interface SessionState {
      * The app reads it to confirm a cap it asked for was applied.
      */
     backfillDays: number
+    /**
+     * Whether broadcast channels' older history is fetched without being asked
+     * (`TELEGRAM_BACKFILL_BROADCAST`). False = only channels the owner opted in
+     * to, one at a time (`extendBackfill` with `channel`).
+     */
+    channelHistory: boolean
   }
+}
+
+/** A poll to send, as the app validated it (`send-telegram-poll`). */
+export interface SendPollInput {
+  question: string
+  options: string[]
+  type: 'quiz' | 'regular'
+  /** 0-based index into `options`; set exactly when `type` is `quiz`. */
+  correctOptionIndex?: number
+  /** Quiz only: shown on a wrong answer. */
+  explanation?: string
+  isAnonymous: boolean
+  allowsMultipleAnswers: boolean
 }
 
 export interface BridgeLoad {
@@ -344,7 +363,7 @@ export class SessionManager {
       mode === 'skip' ? undefined : this.sessionCounts(id, mode === 'fresh'),
     ])
     const rt = this.runtime(id)
-    return describe(rt, row, this.config.telegram !== undefined, counts, this.backfillFor(row).days)
+    return describe(rt, row, this.config.telegram !== undefined, counts, this.backfillFor(row).days, this.config.backfill.includeBroadcast)
   }
 
   /**
@@ -609,15 +628,20 @@ export class SessionManager {
    * session's backfill in its usual order and at its usual pace — no Telegram
    * request is made here, so it works while disconnected and resumes on connect.
    *
+   * With `channel`, also a broadcast channel whose history was skipped
+   * (`TELEGRAM_BACKFILL_BROADCAST` off): the owner opted in to this one channel,
+   * and it is fetched like any other chat from then on.
+   *
    * The day limit is untouched: a chat that reaches it stops there (`days`)
    * however much more it was given. Refusals carry a `code` the app branches on:
    * `chat_unknown`, `backfill_not_stopped` (still fetching, or stopped for a
    * reason more messages cannot lift — `stopped` says which).
    */
-  async extendBackfill(id: string, chatId: string): Promise<{ chatId: string, count: number, limit: number }> {
+  async extendBackfill(id: string, request: { chatId: string, channel: boolean }): Promise<{ chatId: string, count: number, limit: number }> {
+    const { chatId, channel } = request
     await this.row(id)
     const more = this.config.backfill.maxPerChat
-    const result = await new SyncStore(this.sql, id).extendBackfill(chatId, more)
+    const result = await new SyncStore(this.sql, id).extendBackfill(chatId, more, channel)
     if (!result) throw new HttpError(404, 'This chat is not synced for this account.', 'chat_unknown')
     if (!result.extended) {
       throw new HttpError(409, extendRefusal(result.stopped), 'backfill_not_stopped')
@@ -653,6 +677,54 @@ export class SessionManager {
       caption,
       parseMode: false,
       forceDocument: false,
+    }))
+  }
+
+  /**
+   * One file sent as a document (PDF, Office, plain text): `forceDocument`, so
+   * teleproto never turns it into a photo or sticker whatever its name. The
+   * bytes and name were checked by the app; the name is what recipients see,
+   * and teleproto derives the MIME type from its extension (sendFile takes no
+   * type), which the app forced to match the bytes. The caption is never
+   * parsed for formatting.
+   */
+  async sendDocument(
+    id: string,
+    chatId: string,
+    file: Buffer,
+    fileName: string,
+    caption: string,
+  ): Promise<{ chatId: string, messageId: number, date: string }> {
+    return this.sendTo(id, chatId, (client, peer) => client.sendFile(peer, {
+      file: new teleproto.uploads.CustomFile(fileName, file.length, '', file),
+      caption,
+      parseMode: false,
+      forceDocument: true,
+      attributes: [new Api.DocumentAttributeFilename({ fileName })],
+    }))
+  }
+
+  /**
+   * One native poll. A quiz carries its correct answer in
+   * `InputMediaPoll.correctAnswers` (0-based indexes), which is what makes
+   * Telegram reveal it once a voter answers; `solution` is the explanation
+   * shown on a wrong answer. Text is never parsed for formatting, like a
+   * text send. teleproto's `sendPoll` builds that media and sends it.
+   */
+  async sendPoll(
+    id: string,
+    chatId: string,
+    poll: SendPollInput,
+  ): Promise<{ chatId: string, messageId: number, date: string }> {
+    return this.sendTo(id, chatId, (client, peer) => client.sendPoll(peer, {
+      question: poll.question,
+      answers: poll.options,
+      quiz: poll.type === 'quiz',
+      correctAnswers: poll.correctOptionIndex === undefined ? undefined : [poll.correctOptionIndex],
+      solution: poll.explanation,
+      publicVoters: !poll.isAnonymous,
+      multipleChoice: poll.allowsMultipleAnswers,
+      parseMode: false,
     }))
   }
 
@@ -731,8 +803,10 @@ export class SessionManager {
       const stopped = () => overCap.signal.aborted
         ? new HttpError(413, `This file is over the ${formatBytes(maxBytes)} this connector fetches.`)
         : new HttpError(504, 'Downloading the file from Telegram took too long, or the caller went away.')
-      const { client, message, info } = await this.locateMedia(id, chatId, messageId, maxBytes, stop, stopped)
+      const { client, message, info, refetch } = await this.locateMedia(id, chatId, messageId, maxBytes, stop, stopped)
       const abandon = (work: Promise<unknown>) => this.holdAbandoned(id, work, client)
+      const located = downloadLocationOf(message)
+      if (!located) throw new HttpError(422, 'This message carries no downloadable file.')
 
       const headers: Record<string, string> = {
         'content-type': info.mimeType,
@@ -749,25 +823,44 @@ export class SessionManager {
         // request it stops waiting for keeps a place in the download limit
         // until it settles (`holdAbandoned`).
         let iterator: AsyncIterator<Buffer> | undefined
+        let location = located
+        // One refetch per download (#365): Telegram answers FILE_REFERENCE_*
+        // when the reference in hand has gone stale — official clients fetch
+        // the message again and retry. Only before any byte went out: a retry
+        // after that would restart a stream the caller already holds part of.
+        let refetched = false
         try {
-          // Made inside the try, so even a synchronous failure here gives the slot back.
-          iterator = client.iterDownload(message, { signal: stop, requestSize: 512 * 1024 })[Symbol.asyncIterator]()
           for (;;) {
-            // Never start another Telegram request for a caller already gone.
-            if (stop.aborted) throw stopped()
-            const step = await untilAborted(iterator.next(), stop, stopped, abandon)
-            if (step.done) break
-            sent += step.value.length
-            if (sent > maxBytes) {
-              overCap.abort()
-              throw stopped()
+            // Made inside the try, so even a synchronous failure here gives the slot back.
+            iterator = client.iterDownload(location.location, { dcId: location.dcId, signal: stop, requestSize: 512 * 1024 })[Symbol.asyncIterator]()
+            try {
+              for (;;) {
+                // Never start another Telegram request for a caller already gone.
+                if (stop.aborted) throw stopped()
+                const step = await untilAborted(iterator.next(), stop, stopped, abandon)
+                if (step.done) break
+                sent += step.value.length
+                if (sent > maxBytes) {
+                  overCap.abort()
+                  throw stopped()
+                }
+                // Past an exact size is as wrong as short of it, and must fail
+                // before the extra bytes go out, not after.
+                if (info.size !== undefined && sent > info.size) {
+                  throw new HttpError(502, 'Telegram sent more than the file\'s size.')
+                }
+                yield step.value
+              }
+              break
             }
-            // Past an exact size is as wrong as short of it, and must fail
-            // before the extra bytes go out, not after.
-            if (info.size !== undefined && sent > info.size) {
-              throw new HttpError(502, 'Telegram sent more than the file\'s size.')
+            catch (error) {
+              if (refetched || sent > 0 || stop.aborted || !isFileReferenceError(error)) throw error
+              refetched = true
+              iterator.return?.(undefined).catch(() => {})
+              const fresh = downloadLocationOf(await refetch())
+              if (!fresh) throw new HttpError(422, 'This message carries no downloadable file.')
+              location = fresh
             }
-            yield step.value
           }
           // teleproto's loop may simply stop on an aborted signal rather than
           // throw: a stream cut short must never end as if the file were whole.
@@ -907,7 +1000,7 @@ export class SessionManager {
     maxBytes: number,
     stop: AbortSignal,
     stopped: () => Error,
-  ): Promise<{ client: TelegramClient, message: Api.Message, info: MediaInfo }> {
+  ): Promise<{ client: TelegramClient, message: Api.Message, info: MediaInfo, refetch: () => Promise<Api.Message> }> {
     // A database read only holds its place; a Telegram request also gets the
     // ceiling that tears its client down (`holdAbandoned`).
     const bounded = <T>(work: Promise<T>): Promise<T> => untilAborted(work, stop, stopped, w => this.holdAbandoned(id, w))
@@ -920,18 +1013,24 @@ export class SessionManager {
 
     const { peer } = await peerFor(store, chatId, bounded)
 
-    let message: Api.Message | undefined
-    try {
-      const [found] = await boundedTelegram(client.getMessages(peer, { ids: [messageId] }))
-      message = found instanceof Api.Message ? found : undefined
+    // Fetched through the chat's peer and refused unless it is that chat's:
+    // private chats and basic groups share one message-id counter per account.
+    const fetchMessage = async (): Promise<Api.Message> => {
+      let found: Api.Message | undefined
+      try {
+        const [first] = await boundedTelegram(client.getMessages(peer, { ids: [messageId] }))
+        found = first instanceof Api.Message ? first : undefined
+      }
+      catch (error) {
+        if (error instanceof HttpError) throw error
+        throw toHttpError(error)
+      }
+      if (!found || markedId(found.peerId) !== chatId) {
+        throw new HttpError(404, 'No message with this id in this chat.', 'message_not_found')
+      }
+      return found
     }
-    catch (error) {
-      if (error instanceof HttpError) throw error
-      throw toHttpError(error)
-    }
-    if (!message || markedId(message.peerId) !== chatId) {
-      throw new HttpError(404, 'No message with this id in this chat.', 'message_not_found')
-    }
+    const message = await fetchMessage()
 
     const info = mediaInfoOf(message.media)
     if (!info) {
@@ -941,7 +1040,7 @@ export class SessionManager {
       throw new HttpError(413, `This file is ${formatBytes(info.size)}, over the ${formatBytes(maxBytes)} this connector fetches.`, undefined, { size: info.size })
     }
     if (stop.aborted) throw stopped()
-    return { client, message, info }
+    return { client, message, info, refetch: fetchMessage }
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
@@ -1435,7 +1534,7 @@ export class SessionManager {
         const row = await this.findRow(rt.id)
         if (!row?.webhook_url) return
 
-        const state = describe(rt, row, this.config.telegram !== undefined, undefined, this.backfillFor(row).days)
+        const state = describe(rt, row, this.config.telegram !== undefined, undefined, this.backfillFor(row).days, this.config.backfill.includeBroadcast)
         const signature = [state.state, state.sessionLost, state.revoked, state.pairing ?? ''].join('|')
         if (signature === rt.lastPublished) return
         rt.lastPublished = signature
@@ -1478,7 +1577,7 @@ function clearRetry(rt: Runtime): void {
   rt.retryAt = undefined
 }
 
-function describe(rt: Runtime, row: SessionRow, telegramConfigured: boolean, counts: ReadCounts | undefined, backfillDays: number): SessionState {
+function describe(rt: Runtime, row: SessionRow, telegramConfigured: boolean, counts: ReadCounts | undefined, backfillDays: number, channelHistory: boolean): SessionState {
   const base = {
     sessionLost: false,
     revoked: rt.revoked || row.revoked_at !== null,
@@ -1494,6 +1593,7 @@ function describe(rt: Runtime, row: SessionRow, telegramConfigured: boolean, cou
       dialogsSyncedAt: row.dialogs_synced_at?.toISOString(),
       pendingBackfill: counts?.value.pending,
       backfillDays,
+      channelHistory,
     },
     me: row.me_id
       ? {
@@ -1650,7 +1750,7 @@ function extendRefusal(stopped: BackfillStop | null): string {
     case null: return 'Older history for this chat is still being fetched.'
     case 'start': return 'All of this chat\'s history is already synced.'
     case 'days': return 'This chat\'s history already reaches back as far as this account syncs.'
-    case 'skipped': return 'Older history is not fetched for broadcast channels.'
+    case 'skipped': return 'Older posts are not fetched for broadcast channels unless you import this channel\'s history.'
     case 'inaccessible': return 'Telegram does not allow this account to read this chat\'s older history.'
     case 'count': return 'Older history for this chat is already being fetched.'
   }

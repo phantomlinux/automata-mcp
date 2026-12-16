@@ -2,13 +2,13 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "app.getautomata/automata",
   "title": "Automata",
-  "description": "Scoped, revocable access to your WhatsApp, Telegram, IMAP email and PostgreSQL for AI agents.",
+  "description": "Open-source MCP access control for AI agents: scoped WhatsApp, Telegram, PostgreSQL and email.",
   "websiteUrl": "https://getautomata.app",
   "repository": {
     "url": "https://github.com/ju-li/automata-mcp",
     "source": "github"
   },
-  "version": "1.7.0",
+  "version": "1.9.3",
   "remotes": [
     {
       "type": "streamable-http",

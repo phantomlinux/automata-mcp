@@ -3,6 +3,7 @@ import type { ZodRawShape } from 'zod'
 import { MAX_REASON_INPUT, recordToolCall } from './tool-calls'
 import type { InstanceKind } from './mcp-scope'
 import type { McpAuth } from './mcp-auth'
+import type { ToolCategory } from '#shared/tool-category'
 
 /**
  * The toolkit's tool definition, taken from `defineMcpTool` itself rather than
@@ -77,6 +78,40 @@ const TOOL_OPT_IN = new Set<string>()
 /** Whether `name` is an opt-in tool. Only meaningful where the tool registry has loaded (see `TOOL_OPT_IN`). */
 export function isOptInTool(name: string): boolean {
   return TOOL_OPT_IN.has(name)
+}
+
+/**
+ * What the tool catalogue (`api/instances/[id]/mcp-tools.get.ts`) says about a
+ * tool beyond the toolkit's own definition. None of it authorizes anything; the
+ * gate is `isToolAllowed`.
+ */
+export interface ToolListing {
+  /** Which group the token setup screens show the tool in. */
+  category: ToolCategory
+  /** One plain sentence for the people setting up a token; `description` is the model's. */
+  summary: string
+  /**
+   * The tool delivers a message to someone, so it applies the token's send
+   * disclaimer itself and the setup screens offer the disclaimer field when a
+   * scope reaches it. Declared here rather than kept as a list in the browser,
+   * so a new send tool cannot be left out of the disclaimer UI.
+   */
+  sends: boolean
+  /**
+   * Kept registered and callable so tokens that name it keep working, hidden
+   * from the setup screens unless a token already grants it.
+   */
+  deprecated: boolean
+  /** Registered only for tokens that reach every table. */
+  allTablesOnly: boolean
+}
+
+/** Filled by `defineKindTool` like `TOOL_KINDS`. */
+const TOOL_LISTINGS = new Map<string, ToolListing>()
+
+/** Listing metadata for `name`. Only meaningful where the tool registry has loaded. */
+export function toolListing(name: string): ToolListing | undefined {
+  return TOOL_LISTINGS.get(name)
 }
 
 /**
@@ -171,14 +206,40 @@ export function defineKindTool<
      * `TOOL_OPT_IN`). For tools that hand out a new class of data or action.
      */
     optIn?: true
+    /** Where the token setup screens list it. See `ToolListing`. */
+    category: ToolCategory
+    /**
+     * What the tool does, in one short sentence for the person setting up a
+     * token (shown in a tooltip). Plain words: no argument names, no backticks
+     * — `description` is written for the model and carries those.
+     */
+    summary: string
+    /** Delivers a message and applies the send disclaimer. See `ToolListing`. */
+    sends?: true
+    /** Callable, hidden from new scopes. See `ToolListing`. */
+    deprecated?: true
+    /**
+     * SQL kinds: registered only for a token whose table scope is "all tables".
+     * For a tool whose answer spans tables no per-table filter can be trusted
+     * to cut (query statistics). Enforced from this closure like `optIn`; the
+     * handler must check again.
+     */
+    allTablesOnly?: true
   },
 ): ToolDefinition<InputSchema, OutputSchema> {
-  const { kind, group, available, expensive, optIn, ...rest } = definition
+  const { kind, group, available, expensive, optIn, category, summary, sends, deprecated, allTablesOnly, ...rest } = definition
   const kinds: readonly InstanceKind[] = Array.isArray(kind) ? kind : [kind as InstanceKind]
 
   TOOL_KINDS.set(rest.name, kinds)
   if (expensive) TOOL_COST.set(rest.name, expensive)
   if (optIn) TOOL_OPT_IN.add(rest.name)
+  TOOL_LISTINGS.set(rest.name, {
+    category,
+    summary,
+    sends: sends === true,
+    deprecated: deprecated === true,
+    allTablesOnly: allTablesOnly === true,
+  })
 
   // A tool argument of the same name would be shadowed by the injected one and
   // then stripped before its handler ran — fail at load instead.
@@ -203,7 +264,9 @@ export function defineKindTool<
     // Kept synchronous: the toolkit evaluates `enabled` twice per request per
     // tool.
     enabled: event =>
-      kinds.some(k => isToolAllowed(event, rest.name, k, { optIn: optIn === true })) && (available?.() ?? true),
+      kinds.some(k => isToolAllowed(event, rest.name, k, { optIn: optIn === true }))
+      && (!allTablesOnly || (event.context.mcpAuth as McpAuth | undefined)?.scope.allTables === true)
+      && (available?.() ?? true),
   })
 }
 

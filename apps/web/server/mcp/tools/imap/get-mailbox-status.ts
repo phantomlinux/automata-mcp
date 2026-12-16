@@ -1,6 +1,8 @@
 export default defineKindTool({
   name: 'get-mailbox-status',
   kind: 'imap',
+  category: 'status',
+  summary: 'Checks the mailbox is reachable and how far syncing has got.',
   title: 'Check mailbox sync',
   description:
     'Report which mailbox this connector reads, whether its sync is working, when it last '

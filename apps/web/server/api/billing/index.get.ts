@@ -25,9 +25,10 @@ export default defineEventHandler(async (event) => {
   const actor = await requireOrgAdmin(event)
 
   const sql = await appDb()
-  const [limits, usage, summary] = await Promise.all([
+  const [limits, usage, week, summary] = await Promise.all([
     loadOrgLimits(sql, actor.org.id),
     orgUsage(sql, actor.org.id),
+    weeklyToolCallsUsed(sql, actor.org.id),
     cloudFetch<CloudSummary>(`/orgs/${encodeURIComponent(actor.org.id)}/billing`).catch(() => undefined),
   ])
 
@@ -36,11 +37,18 @@ export default defineEventHandler(async (event) => {
     // Without the cloud service the plan is whatever the limits say.
     plan: summary?.plan ?? (hasLimits(limits) ? 'free' : 'pro'),
     billingUnavailable: !summary,
-    usage,
+    // Tool calls this week, counted only while a weekly limit applies
+    // (weekly-tool-calls.ts) — 0 otherwise, so shown only beside a limit.
+    usage: { ...usage, toolCallsThisWeek: week.used, weekResetsAt: week.resetsAt },
     // What is enforced, read from the entitlement columns, so the page shows
     // exactly what the checks will apply.
     limits: hasLimits(limits)
-      ? { connections: limits?.max_connections, tokens: limits?.max_tokens, members: limits?.max_members }
+      ? {
+          connections: limits?.max_connections,
+          tokens: limits?.max_tokens,
+          members: limits?.max_members,
+          toolCallsPerWeek: limits?.max_tool_calls_per_week,
+        }
       : null,
     overLimit: overLimit(limits, usage),
   }

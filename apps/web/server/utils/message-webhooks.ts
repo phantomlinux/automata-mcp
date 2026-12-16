@@ -62,7 +62,7 @@ import {
  * per-process worker claims due rows under a lease, claims serialized across
  * replicas by an advisory lock (which is also where the rate caps are spent).
  *
- * **Per webhook, which messages count and how often** (migration 0035):
+ * **Per webhook, which messages count and how often** (migration 0038):
  * only a wake word or a mention of the account triggers (text read in memory at enqueue, again from the message DB at delivery, stored and
  * logged nowhere); `min_interval_seconds` spaces a chat's notices, enforced at
  * enqueue (due_at) and at the claim (under its lock).
@@ -636,8 +636,8 @@ const OWN_SEND_WAIT_MS = 2_000
 
 /**
  * Remember a message this app sent, so a wake word in it never wakes a
- * wake-mode webhook (the bot's reply naming the bot). Ids only. Awaited by the
- * send tools, so it is there before the caller hears of the send; never
+ * webhook (the bot's reply naming the bot). Ids only. Awaited by every send
+ * (`postEvolutionSend`), so it is there before the caller hears of the send; never
  * throws, and bounded — the message has gone out, whatever happens here.
  */
 export async function noteOwnSend(instance: AppInstance, result: unknown): Promise<void> {

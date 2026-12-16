@@ -6,6 +6,8 @@
 export default defineKindTool({
   name: 'get-database-info',
   kind: ['postgres'],
+  category: 'status',
+  summary: 'Checks the connection and reports the database version and role.',
   group: 'sql',
   title: 'Check the database connection',
   description:

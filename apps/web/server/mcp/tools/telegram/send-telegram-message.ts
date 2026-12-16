@@ -1,4 +1,6 @@
 import { z } from 'zod'
+// Explicit, not auto-imported: spread at module top level (the TDZ rule).
+import { telegramRecipientSchema } from '~~/server/utils/telegram'
 
 const TELEGRAM_MAX_TEXT = 4096
 
@@ -13,6 +15,9 @@ const TELEGRAM_MAX_TEXT = 4096
 export default defineKindTool({
   name: 'send-telegram-message',
   kind: 'telegram',
+  category: 'send',
+  summary: 'Sends a text message.',
+  sends: true,
   title: 'Send Telegram message',
   description:
     'Send a plain-text Telegram message from the connected account, to a `chatId` from '
@@ -31,18 +36,11 @@ export default defineKindTool({
     openWorldHint: true,
   },
   inputSchema: {
-    chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id written as a string of digits').optional()
-      .describe('Chat id from list-telegram-chats, as a string'),
-    username: z.string().min(1).max(64).optional()
-      .describe('Instead of chatId: a public @username, a t.me link, or a phone number'),
+    ...telegramRecipientSchema,
     text: z.string().min(1).max(TELEGRAM_MAX_TEXT).describe('Message text, sent exactly as written (Telegram\'s limit is 4096 characters)'),
   },
   handler: async ({ chatId, username, text }) => {
     const { scope, sendDisclaimer } = useMcpAuth()
-
-    if (Boolean(chatId) === Boolean(username)) {
-      throw createError({ statusCode: 400, message: 'Pass exactly one of `chatId` or `username`.' })
-    }
 
     // Checked before anything is resolved or sent: refusing here names the cut
     // to make, where the bridge would only relay Telegram's MESSAGE_TOO_LONG.
@@ -61,7 +59,7 @@ export default defineKindTool({
 
     try {
       const result = await bridge.send(target, body)
-      return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
+      return { ...result, ...disclaimerField(sendDisclaimer) }
     }
     catch (error) {
       relayBridgeError(error, 'send the message')

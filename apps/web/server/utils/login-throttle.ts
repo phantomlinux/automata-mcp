@@ -65,8 +65,8 @@ function throttleIp(event: H3Event): string {
   return throttleAddress(clientIp(event))
 }
 
-/** The 429 every throttle here answers, with `Retry-After` for the time left. */
-function throwThrottled(event: H3Event, retryInMs: number, message: string): never {
+/** The 429 every throttle answers, with `Retry-After` for the time left. */
+export function throwThrottled(event: H3Event, retryInMs: number, message: string): never {
   setResponseHeader(event, 'Retry-After', Math.max(1, Math.ceil(retryInMs / 1000)))
   throw createError({ statusCode: 429, statusMessage: message })
 }

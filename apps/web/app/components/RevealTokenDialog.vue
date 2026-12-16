@@ -14,12 +14,11 @@ const open = computed({
 
 <template>
   <Dialog v-model:open="open">
-    <DialogContent class="max-h-[85vh] overflow-x-hidden overflow-y-auto sm:max-w-xl">
+    <DialogContent class="max-h-[85vh] overflow-x-hidden overflow-y-auto sm:max-w-2xl">
       <DialogHeader>
         <DialogTitle>Your connector token</DialogTitle>
-        <DialogDescription>
-          Copy it now. It is stored only as a hash, so this is the one and only time
-          it can be shown.
+        <DialogDescription class="font-semibold text-destructive">
+          Copy it now. This will not be shown again.
         </DialogDescription>
       </DialogHeader>
 

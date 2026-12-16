@@ -43,8 +43,12 @@ interface StatusResponse {
   number?: string
   error?: string
   stats?: { messages: number, chats: number, asOf?: string }
-  /** `historyDays`: how far back this account's older history is fetched, from the bridge. */
-  sync?: { backfilling: boolean, pendingBackfill?: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number }
+  /**
+   * `historyDays`: how far back this account's older history is fetched, from the bridge.
+   * `channelHistory` false: broadcast channels' older posts are imported only one
+   * channel at a time, from the Chats list. Absent from an older bridge.
+   */
+  sync?: { backfilling: boolean, pendingBackfill?: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number, channelHistory?: boolean }
   /** Linking now fetches only recent history (`historyLimited`). Policy, not the linked account's fact. */
   historyLimitedByPlan?: boolean
 }
@@ -71,10 +75,7 @@ const id = computed(() => props.id)
  * just-linked account's counts are small, so these reads are cheap.
  */
 const FRESH_COUNTS_AFTER_LINK_MS = 3 * 60 * 1000
-const freshCounts = ref(false)
-const { start: startFreshCounts } = useTimeoutFn(() => {
-  freshCounts.value = false
-}, FRESH_COUNTS_AFTER_LINK_MS, { immediate: false })
+const { isPending: freshCounts, start: startFreshCounts } = useTimeoutFn(() => {}, FRESH_COUNTS_AFTER_LINK_MS, { immediate: false })
 
 const { data, refresh } = await useFetch<StatusResponse>(() => `/api/instances/${id.value}`, {
   query: computed(() => (freshCounts.value ? { fresh: 'counts' } : {})),
@@ -163,7 +164,6 @@ async function applyPairing(view: PairingView) {
     pairingError.value = view.error ?? 'Linking did not complete. Start again to get a new QR code.'
   }
   else {
-    freshCounts.value = true
     startFreshCounts()
   }
   await refresh()
@@ -443,6 +443,7 @@ const hosted = useHosted()
         :stats="data?.stats"
         :can-read-messages="data?.instance.canReadMessages !== false"
         :more-history="moreHistory"
+        :channels-skipped="data?.sync?.channelHistory === false"
       />
 
       <p class="text-xs text-muted-foreground">
@@ -463,6 +464,20 @@ const hosted = useHosted()
           {{ data.sync.historyDays === 1 ? 'day' : 'days' }}, up to
           {{ count.format(TELEGRAM_HISTORY_MESSAGES_PER_CHAT) }} messages per chat<template v-if="moreHistory === 'load'">;
             open Chats to load more for one chat</template>.
+        </template>
+      </p>
+      <!-- Absent from an older bridge: then nothing is claimed either way. -->
+      <p v-if="data?.sync?.channelHistory === false" class="text-xs text-muted-foreground">
+        Broadcast channels are not imported by default: only posts that arrived after
+        linking are kept.
+        <template v-if="moreHistory === 'load'">
+          Open Chats to import one channel's older posts.
+        </template>
+        <UpgradeLink v-else-if="moreHistory === 'upgrade'">
+          to import a channel's older posts.
+        </UpgradeLink>
+        <template v-else>
+          Whoever manages this connection can import a channel's older posts.
         </template>
       </p>
     </template>

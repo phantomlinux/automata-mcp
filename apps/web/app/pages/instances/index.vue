@@ -3,18 +3,28 @@ import { PlusIcon } from '@lucide/vue'
 
 const { user, isAdmin, canCreateConnections } = useSession()
 
-const { data, status } = await useFetch<{ instances: InstanceListRow[] }>('/api/instances')
+// Lazy: on a client-side navigation (sign-in, the nav link) the page renders at
+// once with skeletons instead of leaving the previous page on screen until
+// every connection's live state has been read — with many connections that
+// looked like the sign-in form had hung. Server render still waits for it.
+const { data, status } = await useFetch<{ instances: InstanceListRow[] }>('/api/instances', { lazy: true })
 
-const empty = computed(() => status.value !== 'pending' && !data.value?.instances?.length)
+const loading = computed(() => status.value === 'idle' || status.value === 'pending')
+const empty = computed(() => !loading.value && !data.value?.instances?.length)
 
 // A fresh organization has nothing to list, so send its admin straight to the
 // create flow — that is what makes signup land somewhere useful rather than on
 // an empty page. A member is not redirected: they usually joined to use what a
 // colleague will assign them, so the empty state offers both paths instead —
 // or only the second, where the organization lets only admins add connections.
+// Checked now (server render, where the list is already here) and again once a
+// client-side load lands.
 if (empty.value && isAdmin.value) {
   await navigateTo('/instances/new', { replace: true })
 }
+watch(empty, (isEmpty) => {
+  if (isEmpty && isAdmin.value) navigateTo('/instances/new', { replace: true })
+})
 
 // ── filters ─────────────────────────────────────────────────────────────────
 // Filtered in the browser on purpose: this listing is never paged — the server
@@ -104,7 +114,7 @@ function clearFilters() {
       </Button>
     </div>
 
-    <div v-if="status === 'pending'" class="grid gap-4 sm:grid-cols-2">
+    <div v-if="loading" class="grid gap-4 sm:grid-cols-2" aria-busy="true" aria-label="Loading connections">
       <Skeleton class="h-40" />
       <Skeleton class="h-40" />
     </div>

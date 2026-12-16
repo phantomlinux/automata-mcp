@@ -1,12 +1,22 @@
 import { assertNever } from '#shared/connection'
+import { TOOL_CATEGORIES, TOOL_CATEGORY_COPY, type ToolCategory } from '#shared/tool-category'
 
 export interface McpToolInfo {
   name: string
   title: string
-  description: string
   readOnly: boolean
   /** Not covered by "All actions": granted only when ticked by name (`optIn` on the server's `defineKindTool`). */
   optIn?: boolean
+  /** Which group the setup screens list it in (`category` on `defineKindTool`). */
+  category: ToolCategory
+  /** One plain sentence for people (`summary` on `defineKindTool`). */
+  summary: string
+  /** Delivers a message and applies the send disclaimer (`sends` on `defineKindTool`). */
+  sends?: boolean
+  /** Still callable, offered only to a token that already names it. */
+  deprecated?: boolean
+  /** Registered only for a token with "All tables" (`allTablesOnly` on `defineKindTool`). */
+  allTablesOnly?: boolean
 }
 
 export interface ScopedChat {
@@ -47,6 +57,8 @@ export interface ScopedChat {
   historyStopped?: 'count' | 'days' | 'skipped' | 'inaccessible'
   /** Telegram only: the oldest message synced, when `historyStopped` is set. */
   historyFrom?: string
+  /** Telegram only: the chat's kind — a `channel` is a broadcast channel. */
+  telegramType?: 'private' | 'bot' | 'group' | 'supergroup' | 'channel'
 }
 
 /** One reachable Postgres relation, `schema.table`, case-sensitive. */
@@ -66,6 +78,21 @@ export interface TokenScope {
   chat_jids: string[]
   all_tables: boolean
   table_names: string[]
+}
+
+/** What a token on this kind of connection is scoped by, as the setup screens word it. */
+export function reachNounOf(kind: InstanceKind): 'Chats' | 'Folders' | 'Tables' {
+  switch (kind) {
+    case 'whatsapp':
+    case 'telegram':
+      return 'Chats'
+    case 'imap':
+      return 'Folders'
+    case 'postgres':
+      return 'Tables'
+    default:
+      return assertNever(kind, 'connection kind')
+  }
 }
 
 export function openScope(): TokenScope {
@@ -164,35 +191,30 @@ export function scopeForSubmit<T extends TokenScope>(scope: T, tools?: readonly 
 export const DEFAULT_SEND_DISCLAIMER = 'Sent using Automata'
 
 /**
- * The tools that send messages on this kind of connection, if it has any.
+ * Whether a token with this scope may send messages from the account.
  *
- * Named rather than inferred from "any write tool": the disclaimer is applied
- * inside these handlers specifically, so a future write tool is not covered by
- * it until it applies the disclaimer itself and is named here.
+ * Read from the catalogue's `sends` flag, which each send tool declares on the
+ * server, so a new send tool cannot be left out of the disclaimer field. A send
+ * tool marked opt-in is granted by name only, "All actions" or not.
+ *
+ * Without the catalogue (still loading, or failed) a messaging connection whose
+ * scope grants anything counts as able to send. Erring that way keeps the
+ * disclaimer: the other way, `disclaimerToSubmit` would drop it on save and the
+ * token would send without the line the owner set.
  */
-function sendToolsOf(kind: InstanceKind): readonly string[] {
+export function allowsSending(scope: TokenScope, kind: InstanceKind, catalogue?: readonly McpToolInfo[]): boolean {
   switch (kind) {
     case 'whatsapp':
-      return ['send-text-message', 'send-whatsapp-image']
     case 'telegram':
-      return ['send-telegram-message', 'send-telegram-image']
+      break
     case 'postgres':
     case 'imap':
-      return []
+      return false
     default:
       return assertNever(kind, 'connection kind')
   }
-}
-
-/**
- * Whether a token with this scope may send messages from the account. A send
- * tool marked opt-in in `catalogue` is granted by name only, "All actions" or not.
- */
-export function allowsSending(scope: TokenScope, kind: InstanceKind, catalogue?: readonly McpToolInfo[]): boolean {
-  const tools = sendToolsOf(kind)
-  if (tools.length === 0) return false
-  const optIn = new Set((catalogue ?? []).filter(tool => tool.optIn).map(tool => tool.name))
-  return tools.some(tool => scope.tool_names.includes(tool) || (scope.all_tools && !optIn.has(tool)))
+  if (!catalogue || catalogue.length === 0) return scope.all_tools || scope.tool_names.length > 0
+  return catalogue.some(tool => tool.sends && grantsTool(scope, tool))
 }
 
 /**
@@ -208,6 +230,96 @@ export function disclaimerToSubmit(
 ): string | null {
   if (!allowsSending(scope, kind, catalogue)) return null
   return disclaimer?.trim() || null
+}
+
+/**
+ * The starting points the Actions step offers. `custom` is what any other
+ * selection reads as; picking it keeps what is ticked.
+ *
+ * No preset ticks an opt-in action: each is granted by name, deliberately, and
+ * a preset that ticked one would grant it to everyone who took the shortcut.
+ * Opt-in names already held survive a preset change. Deprecated aliases are
+ * never ticked either — their replacements are.
+ */
+export type ToolPreset = 'read' | 'readSend' | 'all' | 'custom'
+
+/** Actions a preset or "Check all" may tick: neither opt-in nor deprecated. */
+export function isOrdinaryTool(tool: McpToolInfo): boolean {
+  return !tool.optIn && !tool.deprecated
+}
+
+function readPresetTools(catalogue: readonly McpToolInfo[]): string[] {
+  return catalogue.filter(tool => isOrdinaryTool(tool) && tool.readOnly).map(tool => tool.name)
+}
+
+/** Read, plus sending and what sending a file needs (the upload link). */
+function readSendPresetTools(catalogue: readonly McpToolInfo[]): string[] {
+  return catalogue
+    .filter(tool => isOrdinaryTool(tool) && (tool.readOnly || tool.sends || tool.category === 'send' || tool.category === 'media'))
+    .map(tool => tool.name)
+}
+
+/** Which presets this catalogue has: "Read and send" only where something sends. */
+export function presetsFor(catalogue: readonly McpToolInfo[]): ToolPreset[] {
+  return catalogue.some(tool => tool.sends)
+    ? ['read', 'readSend', 'all', 'custom']
+    : ['read', 'all', 'custom']
+}
+
+/** The preset a scope matches, else `custom`. */
+export function presetOf(scope: TokenScope, catalogue: readonly McpToolInfo[]): ToolPreset {
+  if (scope.all_tools) return 'all'
+  const optIn = new Set(catalogue.filter(tool => tool.optIn).map(tool => tool.name))
+  const held = new Set(scope.tool_names.filter(name => !optIn.has(name)))
+  const same = (names: string[]) => names.length === held.size && names.every(name => held.has(name))
+  if (same(readPresetTools(catalogue))) return 'read'
+  if (presetsFor(catalogue).includes('readSend') && same(readSendPresetTools(catalogue))) return 'readSend'
+  return 'custom'
+}
+
+/**
+ * The scope with `preset` applied to its actions; chats and tables untouched.
+ * `custom` from "All actions" ticks every ordinary action, so switching to it
+ * starts from what the token had rather than from nothing.
+ */
+export function applyPreset(scope: TokenScope, preset: ToolPreset, catalogue: readonly McpToolInfo[]): TokenScope {
+  const optIn = new Set(catalogue.filter(tool => tool.optIn).map(tool => tool.name))
+  const heldOptIn = scope.tool_names.filter(name => optIn.has(name))
+  switch (preset) {
+    case 'all':
+      return { ...scope, all_tools: true, tool_names: heldOptIn }
+    case 'read':
+      return { ...scope, all_tools: false, tool_names: [...readPresetTools(catalogue), ...heldOptIn] }
+    case 'readSend':
+      return { ...scope, all_tools: false, tool_names: [...readSendPresetTools(catalogue), ...heldOptIn] }
+    case 'custom':
+      return scope.all_tools
+        ? { ...scope, all_tools: false, tool_names: [...catalogue.filter(isOrdinaryTool).map(tool => tool.name), ...heldOptIn] }
+        : scope
+    default:
+      return assertNever(preset, 'tool preset')
+  }
+}
+
+/** Whether this scope grants `tool`: by name, or under "All actions" unless it is opt-in. */
+export function grantsTool(scope: TokenScope, tool: McpToolInfo): boolean {
+  return scope.tool_names.includes(tool.name) || (scope.all_tools && !tool.optIn)
+}
+
+/**
+ * Actions grouped by their `category`, in `TOOL_CATEGORIES` order, empty groups
+ * dropped. A deprecated alias is listed only while the token names it, so it
+ * can be unticked; nobody is offered it fresh.
+ */
+export function toolsByCategory(tools: readonly McpToolInfo[], scope: TokenScope) {
+  return TOOL_CATEGORIES
+    .map((category: ToolCategory) => ({
+      category,
+      ...TOOL_CATEGORY_COPY[category],
+      tools: tools.filter(tool => tool.category === category
+        && (!tool.deprecated || scope.tool_names.includes(tool.name))),
+    }))
+    .filter(group => group.tools.length > 0)
 }
 
 function plural(n: number, noun: string): string {

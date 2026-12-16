@@ -1,5 +1,6 @@
 // Checks for how the MCP rate limit counts a request (server/utils/mcp-rpc-body.ts)
-// and charges it (server/utils/token-bucket.ts).
+// and charges it (server/utils/token-bucket.ts), and the week a weekly
+// tool-call limit counts in (server/utils/week-window.ts).
 //
 //   pnpm test:rate-limit
 //
@@ -10,6 +11,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rpcBodyOf } from '../server/utils/mcp-rpc-body.ts'
 import { decideBuckets } from '../server/utils/token-bucket.ts'
+import { nextWeekStartUtc, noticesCrossed, weekStartDate, weekStartUtc } from '../server/utils/week-window.ts'
 
 const call = (id, name = 'list-tables') => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} } })
 
@@ -68,4 +70,38 @@ test('one oversized bucket refuses the whole charge, all or nothing', () => {
   assert.ok(decision.waitMs > 0)
   assert.equal(decision.limiting, 1)
   assert.equal(decision.next, undefined)
+})
+
+// --- Weekly tool-call limit: the week (week-window.ts) ---
+
+test('a week starts Monday 00:00 UTC, whatever day it is now', () => {
+  const monday = Date.UTC(2026, 11, 7) // Monday 7 December 2026
+  for (let day = 0; day < 7; day++) {
+    const now = monday + day * 86_400_000 + 13 * 3_600_000 + 17
+    assert.equal(weekStartUtc(now), monday, `day ${day}`)
+    assert.equal(weekStartDate(now), '2026-12-07')
+  }
+  // Sunday 23:59:59.999 is still the same week; Monday 00:00 is the next.
+  assert.equal(weekStartUtc(monday + 7 * 86_400_000 - 1), monday)
+  assert.equal(weekStartUtc(monday + 7 * 86_400_000), monday + 7 * 86_400_000)
+})
+
+test('the wait for the next week is never zero and never over a week', () => {
+  const monday = Date.UTC(2026, 11, 7)
+  assert.equal(nextWeekStartUtc(monday) - monday, 7 * 86_400_000)
+  assert.equal(nextWeekStartUtc(monday + 7 * 86_400_000 - 1) - (monday + 7 * 86_400_000 - 1), 1)
+})
+
+test('a week crossing the year keeps Monday', () => {
+  // Thursday 1 January 2026 belongs to the week of Monday 29 December 2025.
+  assert.equal(weekStartDate(Date.UTC(2026, 0, 1, 12)), '2025-12-29')
+})
+
+test('notices fire once, when their threshold is crossed', () => {
+  assert.deepEqual(noticesCrossed(7_999, 8_000, 10_000), { warn: true, exhausted: false })
+  assert.deepEqual(noticesCrossed(8_000, 8_001, 10_000), { warn: false, exhausted: false })
+  assert.deepEqual(noticesCrossed(9_999, 10_000, 10_000), { warn: false, exhausted: true })
+  // One batch jumping both thresholds answers both.
+  assert.deepEqual(noticesCrossed(7_990, 10_000, 10_000), { warn: true, exhausted: true })
+  assert.deepEqual(noticesCrossed(10_000, 10_000, 10_000), { warn: false, exhausted: false })
 })

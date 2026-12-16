@@ -77,13 +77,13 @@ import { rememberBounded } from './lookup-cache'
  * looked at afterwards. A real wedge leaves the row `PENDING` for hours, so
  * waiting longer costs minutes of detection, not the detection.
  */
-const ACK_CHECK_DELAY_MS = 10 * 60_000
+export const ACK_CHECK_DELAY_MS = 10 * 60_000
 
 /**
  * Misses in a row, with no ack between, that record the socket dead. Wedged
  * accounts had every send of the day pending, so a third costs them nothing.
  */
-const MISSES_TO_RECORD = 3
+export const MISSES_TO_RECORD = 3
 
 
 /** Checks waiting on their timer, all connections together. Past it, new sends go unchecked. */

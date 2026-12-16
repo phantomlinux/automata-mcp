@@ -9,7 +9,8 @@ import type { EmailBrand, RenderedEmail } from './layout.ts'
  * The account emails: signup verification (self and invited), already
  * registered, email-change verification, email-changed notice, invitation,
  * password reset (self and admin-requested), password-changed notice,
- * connector token request, account-deleted notice.
+ * connector token request, account-deleted notice, weekly tool-call limit
+ * notices (near and reached).
  * Copy comes from the "Account emails" boards on the Claude Design canvas;
  * the differences from it, and why, are listed in the PR that added them.
  *
@@ -383,6 +384,74 @@ export function tokenRequestEmail(p: {
       !p.url && body('Open the connection in Automata and look under Connector tokens.'),
       divider(),
       secondary('Nothing reaches their AI assistant until you approve. Approving doesn’t send them the token: they collect it from the same page afterwards.'),
+    ],
+  }, brand)
+}
+
+// ── 9 · weekly tool-call limit (to the organization's admins) ──────────────
+
+/** Shared values for both weekly-limit notices. */
+interface ToolCallLimitMail {
+  orgName: string
+  /** Calls counted this week so far. */
+  used: number
+  /** The organization's weekly limit. */
+  limit: number
+  /** When the counter starts again: the next Monday 00:00 UTC. */
+  resetsAt: Date
+  /**
+   * The Billing page. Absent when `NUXT_PUBLIC_APP_URL` is unset — never built
+   * from the request, same rule as every other link in these mails.
+   */
+  url?: string
+}
+
+function count(n: number): string {
+  return n.toLocaleString('en-US')
+}
+
+function resetsLine(at: Date): string {
+  return `Monday, ${formatDateTime(at)}`
+}
+
+export function toolCallsNearLimitEmail(p: ToolCallLimitMail, brand: EmailBrand): RenderedEmail {
+  const org = nameOr(p.orgName, 'your organization')
+  return renderEmail({
+    subject: `${org} has used ${count(p.used)} of its ${count(p.limit)} tool calls this week`,
+    preview: 'Connectors stop answering when the weekly limit is reached, until Monday.',
+    reason: `You’re getting this because you’re an admin of ${org} on Automata.`,
+    blocks: [
+      eyebrow('Usage'),
+      heading('Your connectors are close to this week’s limit.'),
+      lead(`${org} has used ${count(p.used)} of the ${count(p.limit)} tool calls its plan includes each week. Once it reaches ${count(p.limit)}, every connector answers with an error until the week starts again.`),
+      rows([['Used this week', `${count(p.used)} of ${count(p.limit)}`], ['Starts again', resetsLine(p.resetsAt)]]),
+      body('Upgrading removes the weekly limit.'),
+      p.url && button('See plans', p.url),
+      p.url && pasteLink('Button not working? Paste this link into your browser:', p.url),
+      !p.url && body('Open Billing in Automata to see plans.'),
+      divider(),
+      secondary('This notice goes out once a week at most, to the organization’s admins.'),
+    ],
+  }, brand)
+}
+
+export function toolCallsLimitReachedEmail(p: ToolCallLimitMail, brand: EmailBrand): RenderedEmail {
+  const org = nameOr(p.orgName, 'your organization')
+  return renderEmail({
+    subject: `${org} reached its ${count(p.limit)} tool calls for this week`,
+    preview: 'Connectors answer with an error until Monday, or until you upgrade.',
+    reason: `You’re getting this because you’re an admin of ${org} on Automata.`,
+    blocks: [
+      eyebrow('Usage'),
+      heading('Your connectors reached this week’s limit.'),
+      lead(`${org} has used all ${count(p.limit)} tool calls its plan includes this week. Until the week starts again, every connector answers tool calls with an error. Nothing is deleted, and nothing needs reconnecting.`),
+      rows([['Used this week', `${count(p.used)} of ${count(p.limit)}`], ['Starts again', resetsLine(p.resetsAt)]]),
+      body('Upgrading removes the weekly limit at once.'),
+      p.url && button('Upgrade', p.url),
+      p.url && pasteLink('Button not working? Paste this link into your browser:', p.url),
+      !p.url && body('Open Billing in Automata to upgrade.'),
+      divider(),
+      secondary('This notice goes out once a week at most, to the organization’s admins.'),
     ],
   }, brand)
 }

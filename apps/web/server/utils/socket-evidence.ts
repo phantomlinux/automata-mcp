@@ -56,9 +56,24 @@ import { rememberBounded } from './lookup-cache'
  */
 const DEAD_SOCKET = /connection closed|not connected|connection lost/i
 
+/**
+ * Evolution's own refusal for an instance that has no socket at all (fork
+ * 3.6.2+, `instanceSocketGuard` on every route that needs one): an account
+ * stored `close` is loaded at boot without connecting. Not evidence of a dead
+ * socket under a live `open` — there is no socket, and the live state says
+ * `close` — so it is kept out of `namesDeadSocket`, whose `not connected`
+ * would otherwise match it.
+ */
+const NO_SOCKET = /^The ".+" instance is not connected$/
+
 /** Whether Evolution's error texts name a dead socket. */
 export function namesDeadSocket(texts: readonly string[]): boolean {
-  return texts.some(text => DEAD_SOCKET.test(text))
+  return texts.some(text => DEAD_SOCKET.test(text) && !NO_SOCKET.test(text.trim()))
+}
+
+/** Whether Evolution refused because the instance has no socket (fork 3.6.2+). */
+export function namesMissingSocket(texts: readonly string[]): boolean {
+  return texts.some(text => NO_SOCKET.test(text.trim()))
 }
 
 /** Shortest gap between two evidence writes for one connection. */

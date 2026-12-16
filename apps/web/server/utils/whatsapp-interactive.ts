@@ -227,7 +227,7 @@ export function interactivePreview(payload: Record<string, any>): string | undef
 /**
  * The inner payload when this one is a `viewOnceMessage*` wrapper around an
  * interactive message, else undefined. Only interactive content is looked
- * through: a view-once photo stays wrapped (see `WRAPPER_KEYS` in `chats.ts`).
+ * through: a view-once photo stays wrapped (see `WRAPPER_KEYS` in `evolution-db.ts`).
  */
 export function viewOnceInteractive(payload: Record<string, any>): Record<string, any> | undefined {
   for (const key of VIEW_ONCE_KEYS) {

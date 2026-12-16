@@ -1,7 +1,7 @@
 {
   "name": "automata",
-  "version": "1.7.0",
-  "description": "Scoped, revocable access to your WhatsApp, Telegram, IMAP email and PostgreSQL for AI agents.",
+  "version": "1.9.3",
+  "description": "Open-source MCP access control for AI agents: scoped WhatsApp, Telegram, PostgreSQL and email.",
   "author": {
     "name": "Ju Li"
   },

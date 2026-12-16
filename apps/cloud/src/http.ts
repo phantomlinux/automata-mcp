@@ -24,6 +24,8 @@ import { HttpError, describeError } from './http-error.ts'
  *            decision and never sees a browser session.
  *            POST /consent-region — the signup page's visitor, by the address
  *            the web app took from the request; no session involved.
+ *            GET /promotions/:code — what the running promotion takes off,
+ *            for the signup page's price.
  *
  * Request bodies and URLs are never logged; errors are logged against the
  * route's label. Messages in 4xx answers are written for the person in the
@@ -31,6 +33,9 @@ import { HttpError, describeError } from './http-error.ts'
  */
 
 const MAX_BODY_BYTES = 16 * 1024
+
+/** Stripe's promotion code alphabet. */
+const PROMOTION_CODE = /^[A-Za-z0-9-]{1,100}$/
 const MAX_WEBHOOK_BYTES = 512 * 1024
 
 type Access = 'public' | 'admin'
@@ -54,7 +59,11 @@ interface Route {
   handle: (request: { id: string, body: unknown, raw?: Buffer, headers: IncomingMessage['headers'], req: IncomingMessage }) => Promise<Reply>
 }
 
-const checkoutBody = z.object({ email: z.string().email().max(320) })
+const checkoutBody = z.object({
+  email: z.string().email().max(320),
+  // The web app's running promotion (NUXT_PROMO), never the browser's choice.
+  promotionCode: z.string().regex(PROMOTION_CODE).optional(),
+})
 const consentRegionBody = z.object({ ip: z.string().max(64) })
 
 /** Webhook events that can change an organization's subscription. */
@@ -151,7 +160,19 @@ export function createCloudServer(billing: Billing, crm: Crm, erasure: Analytics
     },
     {
       label: 'POST /orgs/:id/checkout', method: 'POST', pattern: /^\/orgs\/([^/]+)\/checkout$/, access: 'admin', needsApp: true,
-      handle: async ({ id, body }) => ({ status: 200, body: { url: await billing.checkout(id, parse(checkoutBody, body).email) } }),
+      handle: async ({ id, body }) => {
+        const { email, promotionCode } = parse(checkoutBody, body)
+        return { status: 200, body: { url: await billing.checkout(id, email, promotionCode) } }
+      },
+    },
+    {
+      // What a promotion code takes off, for the web app's price display.
+      // 404 = not an active code anyone may use; show the plain price.
+      label: 'GET /promotions/:code', method: 'GET', pattern: /^\/promotions\/([A-Za-z0-9-]{1,100})$/, access: 'admin',
+      handle: async ({ id }) => {
+        const promotion = await billing.promotion(id)
+        return promotion ? { status: 200, body: promotion } : { status: 404, body: { error: 'No such promotion.' } }
+      },
     },
     {
       label: 'POST /orgs/:id/portal', method: 'POST', pattern: /^\/orgs\/([^/]+)\/portal$/, access: 'admin', needsApp: true,

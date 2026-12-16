@@ -62,9 +62,9 @@ export default defineNuxtConfig({
       '23 4 * * *': ['mcp:prune-tool-calls'],
       // Finished message webhook events past their 7 days. Idempotent, replicas fine.
       '37 4 * * *': ['webhooks:prune'],
-      // WhatsApp connections never paired within an hour. Leased per row, so
-      // replicas are fine. See server/utils/unpaired-reaper.ts.
-      '*/10 * * * *': ['instances:reap-unpaired'],
+      // WhatsApp connections never paired within an hour (leased per row), and
+      // upload links an hour past expiry (idempotent). Replicas are fine.
+      '*/10 * * * *': ['instances:reap-unpaired', 'uploads:prune'],
     },
   },
 
@@ -234,6 +234,11 @@ export default defineNuxtConfig({
 
     public: {
       appUrl: '',
+      // Operator's status note (NUXT_PUBLIC_STATUS_NOTE), a banner at the top
+      // of every page while non-empty — outages, maintenance. Plain text; read
+      // at startup, so changing it takes a restart, not a rebuild. See
+      // app/components/StatusNote.vue.
+      statusNote: '',
       // Product analytics in the browser, hosted offering only: the plugin
       // also asks /api/hosted, so a self-hosted deployment never loads it even
       // with a key set. Cookieless, follows each organization's telemetry

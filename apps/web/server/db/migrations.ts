@@ -1045,7 +1045,91 @@ export const APP_MIGRATIONS: AppMigration[] = [
     `,
   },
   {
-    name: '0034_message_webhooks',
+    name: '0034_free_tier_v2',
+    sql: /* sql */ `
+      -- Which version of the hosted Free plan an organization was born on.
+      -- The cloud service decides Free's numbers per version (apps/cloud
+      -- plans.ts); this app only stores the version and obeys the numbers.
+      -- Every organization that exists now is 1 (the original Free) and stays
+      -- 1 for good: leaving Pro returns it to its own version. New
+      -- organizations take theirs from app.entitlement_defaults at signup.
+      -- Meaningless on a self-hosted deployment, where nothing is limited.
+      ALTER TABLE app.organizations
+        ADD COLUMN free_tier smallint NOT NULL DEFAULT 1 CHECK (free_tier IN (1, 2)),
+        -- Tool calls per calendar week (Monday 00:00 UTC). NULL is unlimited:
+        -- every self-hosted organization, Pro, and Free version 1.
+        ADD COLUMN max_tool_calls_per_week integer CHECK (max_tool_calls_per_week >= 0);
+
+      ALTER TABLE app.entitlement_defaults
+        ADD COLUMN free_tier smallint CHECK (free_tier IN (1, 2)),
+        ADD COLUMN max_tool_calls_per_week integer CHECK (max_tool_calls_per_week >= 0);
+
+      -- The weekly counter (weekly-tool-calls.ts). One row per organization
+      -- per week, written only for organizations with a weekly limit. Taken
+      -- by one conditional upsert, so a request that would pass the limit
+      -- takes nothing. warned_at / exhausted_at claim the two notices, once
+      -- per week each. Pruned after eight weeks (mcp:prune-tool-calls).
+      CREATE TABLE app.mcp_weekly_usage (
+        org          text NOT NULL REFERENCES app.organizations (id) ON DELETE CASCADE,
+        week_start   date NOT NULL,
+        calls        integer NOT NULL CHECK (calls >= 0),
+        warned_at    timestamptz,
+        exhausted_at timestamptz,
+        PRIMARY KEY (org, week_start)
+      );
+      CREATE INDEX mcp_weekly_usage_week_idx ON app.mcp_weekly_usage (week_start);
+    `,
+  },
+  {
+    name: '0035_whatsapp_group_refresh_requests',
+    sql: /* sql */ `
+      -- When someone last asked for this group's name to be looked up again:
+      -- the Refresh name button in the dashboard's Chats list, or Evolution's
+      -- groups.update webhook (a rename). A request newer than checked_at puts
+      -- the group first in the account's next lookup run, ahead of the
+      -- seven-day refresh; the run's own pacing is unchanged. The lookup that
+      -- follows moves checked_at past it, which is what spends it.
+      --
+      -- checked_at becomes nullable: a group Evolution named from "Chat".name
+      -- and no lookup ever touched gets its row from the request, before any
+      -- lookup — NULL there means never looked up, which is what the code
+      -- already read an absent row as.
+      ALTER TABLE app.whatsapp_groups
+        ALTER COLUMN checked_at DROP NOT NULL,
+        ALTER COLUMN checked_at DROP DEFAULT,
+        ADD COLUMN requested_at timestamptz;
+    `,
+  },
+  {
+    name: '0036_send_uploads',
+    sql: /* sql */ `
+      -- Upload links (send-uploads.ts): a slot a file is posted to, then
+      -- claimed once by a send tool of the token that minted it. The link's
+      -- secret is stored as SHA-256 only. Rows go an hour past expiry
+      -- (uploads:prune); bytes are cleared as soon as a send claims them.
+      -- CASCADE both ways: a slot means nothing without its token or
+      -- connection, and holds no outside resource that deleteInstance must
+      -- release first.
+      CREATE TABLE app.send_uploads (
+        id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+        token_id    text NOT NULL REFERENCES app.mcp_tokens (id) ON DELETE CASCADE,
+        instance    text NOT NULL REFERENCES app.instances (id) ON DELETE CASCADE,
+        secret_hash text NOT NULL CHECK (length(secret_hash) = 64),
+        created     timestamptz NOT NULL DEFAULT now(),
+        expires_at  timestamptz NOT NULL,
+        uploaded_at timestamptz,
+        used_at     timestamptz,
+        file_name   text,
+        size        integer,
+        bytes       bytea
+      );
+      CREATE INDEX send_uploads_open_idx ON app.send_uploads (token_id) WHERE used_at IS NULL;
+      CREATE INDEX send_uploads_instance_idx ON app.send_uploads (instance);
+      CREATE INDEX send_uploads_expires_idx ON app.send_uploads (expires_at);
+    `,
+  },
+  {
+    name: '0037_message_webhooks',
     sql: /* sql */ `
       -- Outbound "new WhatsApp messages" hints (#381, docs/plans/message-webhooks.md).
       -- One webhook per connector token, not per connection: scope, revocation,
@@ -1138,9 +1222,9 @@ export const APP_MIGRATIONS: AppMigration[] = [
     `,
   },
   {
-    name: '0035_message_webhook_triggers',
+    name: '0038_message_webhook_triggers',
     sql: /* sql */ `
-      -- Per-webhook trigger and pacing (#381 follow-up, docs/webhooks.md "Wake mode").
+      -- Per-webhook trigger and pacing (#381 follow-up, docs/webhooks.md "What wakes it").
       -- Defaults keep every existing webhook as it was: 'all' mode, 10 s spacing
       -- (= the coalescing window, DEBOUNCE_MS).
       --
@@ -1165,7 +1249,7 @@ export const APP_MIGRATIONS: AppMigration[] = [
       CREATE INDEX message_webhook_events_first_claimed
         ON app.message_webhook_events (webhook, chat_jid, first_claimed_at) WHERE first_claimed_at IS NOT NULL;
 
-      -- Ids of messages this app sent (send-text-message, send-whatsapp-image),
+      -- Ids of messages this app sent (every WhatsApp send tool),
       -- so a wake word in the bot's own reply never wakes it again. Ids only,
       -- kept two days (webhooks:prune).
       CREATE TABLE app.message_webhook_own_sends (
@@ -1178,7 +1262,7 @@ export const APP_MIGRATIONS: AppMigration[] = [
     `,
   },
   {
-    name: '0036_message_webhook_wake_only',
+    name: '0039_message_webhook_wake_only',
     sql: /* sql */ `
       -- Every-message mode is gone: a webhook counts only wake words and
       -- mentions (docs/webhooks.md "What wakes it"). One that was in that mode

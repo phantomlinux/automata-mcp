@@ -1,8 +1,10 @@
 import { z } from 'zod'
-import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from '~~/server/utils/chat-jid'
+import { chatJidSchema } from '~~/server/utils/chat-jid'
 import type { ChatMessage } from '~~/server/utils/chats'
 import type { ChatExpansion } from '~~/server/utils/mcp-scope'
 import type { LidLinks } from '~~/server/utils/whatsapp-identity'
+// Explicit, not auto-imported: read at module top level (the TDZ rule).
+import { AFTER_DESCRIPTION } from '~~/server/utils/read-cursor'
 
 /**
  * Read tool. Unlike list-chats this refuses loudly when the requested chat is out
@@ -29,6 +31,8 @@ import type { LidLinks } from '~~/server/utils/whatsapp-identity'
 export default defineKindTool({
   name: 'read-messages',
   kind: 'whatsapp',
+  category: 'read',
+  summary: 'Reads messages in one chat.',
   title: 'Read WhatsApp messages',
   description:
     'Read one page of messages from one WhatsApp conversation, newest first. '
@@ -72,7 +76,10 @@ export default defineKindTool({
     + '\'encrypted-edit\'`: the current wording of that message is unknown '
     + 'here, so report it as unknown rather than treating the earlier version '
     + 'as final. To find a message by what it says, prefer search-messages when '
-    + 'this connector offers it.',
+    + 'this connector offers it. To check for new messages later, keep the `cursor` '
+    + 'of the first page and pass it back as `after`: that returns only messages newer '
+    + 'than it, oldest first, with a fresh `cursor` (the same one when nothing is new); '
+    + 'while `hasMore` is true, call again with the new `cursor`.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -80,11 +87,12 @@ export default defineKindTool({
     openWorldHint: true,
   },
   inputSchema: {
-    jid: z.string().max(MAX_CHAT_JID_LENGTH).regex(CHAT_JID_PATTERN, CHAT_JID_MESSAGE).describe('Chat identifier from list-chats, exactly as returned, e.g. 5511999999999@s.whatsapp.net or 79972425314508@lid'),
+    jid: chatJidSchema.describe('Chat identifier from list-chats, exactly as returned, e.g. 5511999999999@s.whatsapp.net or 79972425314508@lid'),
     limit: z.number().int().min(1).max(200).default(50).describe('How many messages to return in this page'),
     page: z.number().int().min(1).default(1).describe('1-based page of `limit` messages, counting back from the newest. Walk this up while `hasMore` is true.'),
     since: z.string().optional().describe('Only messages at or after this date, e.g. 2024-03-01 or 2024-03-01T12:00:00Z'),
     until: z.string().optional().describe('Only messages at or before this date. Pass back the `window.until` from a previous page when paging a range.'),
+    after: z.string().max(600).optional().describe(AFTER_DESCRIPTION),
     includeReactions: z.boolean().default(false).describe(
       'Include reaction messages. Each reaction is its own record — an id, an '
       + 'author, a timestamp and an emoji — so in an active group they are a '
@@ -93,8 +101,11 @@ export default defineKindTool({
       + 'reacted is the question.',
     ),
   },
-  handler: async ({ jid, limit, page, since, until, includeReactions }) => {
+  handler: async ({ jid, limit, page, since, until, after, includeReactions }) => {
     const { instance, scope } = useMcpAuth()
+
+    const cursorIn = cursorFromRequest(after, 'whatsapp', jid, { page, since, until })
+    if (cursorIn && 'refused' in cursorIn) throw createError({ statusCode: 400, message: cursorIn.refused })
 
     // Asserts `jid` itself first, exactly as before; a linked partner is added
     // only when the token is scoped to it too.
@@ -119,10 +130,39 @@ export default defineKindTool({
     // `includeReactions` is passed alongside `range` rather than folded into it:
     // `range` is echoed back to the caller as `window`, and it should describe
     // the time bounds and nothing else.
-    const [{ messages, hasMore, total, protocolMessagesExcluded }, partialHistory] = await Promise.all([
-      listMessages(instance, chat.jids, { limit, page, ...range, includeReactions }),
-      recentHistoryOnly(instance),
+    const [{ messages, hasMore, newest, total, protocolMessagesExcluded }, partialHistory] = await Promise.all([
+      listMessages(instance, chat.jids, {
+        limit,
+        page,
+        ...range,
+        includeReactions,
+        after: cursorIn,
+      }),
+      // A forward read reports no history flag: skip the lookup.
+      cursorIn ? undefined : recentHistoryOnly(instance),
     ])
+
+    if (cursorIn) {
+      const cursor = cursorAfter(cursorIn, newest)
+      return {
+        jid,
+        after,
+        count: messages.length,
+        // Oldest first here: more newer messages wait behind this page.
+        hasMore,
+        cursor,
+        ...(protocolMessagesExcluded > 0 && { protocolMessagesExcluded }),
+        ...(!includeReactions && { reactionsExcluded: true }),
+        note: afterNote(hasMore, messages.length),
+        messages,
+      }
+    }
+
+    // A cursor for later polls, from a read that started at the newest message:
+    // page 1 with no upper bound. An empty chat starts from the beginning.
+    const cursor = page === 1 && !range.until
+      ? firstPageCursor('whatsapp', jid, newest)
+      : undefined
 
     const identity = linkStatus(jid, chat, links)
 
@@ -158,6 +198,7 @@ export default defineKindTool({
         totalPages: Math.max(1, Math.ceil(total / limit)),
       }),
       ...(hasMore && { nextPage: page + 1 }),
+      ...(cursor && { cursor }),
       ...(bounded && { window: range }),
       // The span these messages actually cover, which is the visible half of
       // what truncation took: with `since` set and `hasMore` true, everything

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from '~~/server/utils/chat-jid'
+import { chatJidSchema, messageIdSchema } from '~~/server/utils/chat-jid'
 
 /**
  * Fetch the file a WhatsApp message carries. Never stored — not in the database,
@@ -27,6 +27,8 @@ import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from '~~/serv
 export default defineKindTool({
   name: 'download-whatsapp-media',
   kind: 'whatsapp',
+  category: 'media',
+  summary: 'Downloads the photo, video, voice note or file a message carries.',
   title: 'Download WhatsApp media',
   description:
     'Download the file a WhatsApp message carries — a photo, video, voice note, audio file, '
@@ -50,8 +52,8 @@ export default defineKindTool({
   expensive: true,
   optIn: true,
   inputSchema: {
-    jid: z.string().max(MAX_CHAT_JID_LENGTH).regex(CHAT_JID_PATTERN, CHAT_JID_MESSAGE).describe('Chat identifier from list-chats or read-messages, exactly as returned'),
-    messageId: z.string().min(1).max(200).regex(/^[A-Za-z0-9_-]+$/, 'a WhatsApp message id').describe('The message `id` from read-messages'),
+    jid: chatJidSchema.describe('Chat identifier from list-chats or read-messages, exactly as returned'),
+    messageId: messageIdSchema.describe('The message `id` from read-messages'),
     delivery: z.enum(['auto', 'inline', 'url']).default('auto')
       .describe('auto: inline when small, else a signed URL. inline: never a URL. url: always a URL.'),
   },

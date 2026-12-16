@@ -1,4 +1,4 @@
-import type { ImapFlow, FetchMessageObject, ListResponse, MessageAddressObject } from 'imapflow'
+import type { ImapFlow, FetchMessageObject, ListResponse, MessageAddressObject, SearchObject } from 'imapflow'
 import type { Sql } from 'postgres'
 import type { AppInstance } from './app-db'
 import type { ImapTarget } from './imap-client'
@@ -56,6 +56,9 @@ const BACKFILL_CHUNK = 500
 const NEW_CHUNK = 2000
 /** Without CONDSTORE, how many of the newest messages have their flags re-read each run. */
 const FLAG_REFRESH = 500
+/** Flag changes held before they are written: rows, and characters, since one row's flags can fill a whole line. */
+const FLAG_BATCH = 1000
+const FLAG_BATCH_CHARS = 1024 * 1024
 /** Mailboxes synced at once by one process. */
 const CONCURRENCY = 4
 /** A full UID listing to find expunged messages, every Nth run — and always when counts disagree. */
@@ -417,12 +420,7 @@ async function syncFolder(instance: AppInstance, client: ImapFlow, path: string,
       SELECT count(*) FROM app.mail_messages WHERE instance_id = ${instance.id} AND folder_path = ${path}`
     let storedCount = Number(counted?.count ?? 0)
     if (lease.runs % EXPUNGE_EVERY === 0 || storedCount > mailbox.exists) {
-      const present = await uidSearchWindowed(client, mailbox.exists, {}, 1, topUid)
-      const result = await sql`
-        DELETE FROM app.mail_messages
-        WHERE instance_id = ${instance.id} AND folder_path = ${path}
-          AND NOT (uid = ANY(${present}::bigint[]))`
-      storedCount -= result.count
+      storedCount -= await deleteExpunged(instance, client, path, mailbox.exists)
     }
 
     // ── backfill, newest first, inside the limits ──
@@ -472,57 +470,84 @@ async function syncFolder(instance: AppInstance, client: ImapFlow, path: string,
   }
 }
 
-/**
- * imapflow answers a failed SEARCH with `false`, not a rejection: a dropped
- * connection, or a reply past the line cap. Read as "no UIDs", that made the
- * expunge pass delete every synced row of the folder, so it throws instead and
- * the folder's run fails as a whole.
- */
-async function uidSearch(client: ImapFlow, query: Parameters<ImapFlow['search']>[0]): Promise<number[]> {
-  const result = await client.search(query, { uid: true })
-  if (!Array.isArray(result)) throw new Error('IMAP SEARCH failed')
-  return result
-}
-
 /** UIDs per SEARCH: at most 50,000 numbers of up to 11 bytes, about half the client's 1 MiB line cap. */
 const SEARCH_UID_WINDOW = 50_000
 
 /**
- * UID SEARCH asked in UID windows of `from`..`to`, so no single answer can
- * outgrow the line cap openImap sets. A server answers SEARCH on one line, and
- * an unbounded `ALL` or `BEFORE` on a large folder would fail the connection
- * (LineTooLarge) and stop the folder's sync. Walks the windows upward, or
- * downward with `descending`, and stops once `enough` UIDs are found, so
- * callers after the newest or oldest few pay for few round trips. A missing
- * UIDNEXT falls back to one open-ended search.
+ * The first `enough` or so UIDs matching `query` in `from`..`to`, asked in UID
+ * windows so no single answer can outgrow the line cap openImap sets. A server
+ * answers SEARCH on one line, and an unbounded `ALL` or `BEFORE` on a large
+ * folder would fail the connection (LineTooLarge) and stop the folder's sync.
+ * Walks the windows upward, or downward with `descending`. A missing UIDNEXT
+ * falls back to one open-ended search.
+ *
+ * `enough` is required: `exists` and `to` are the server's claims, so it is
+ * the only bound on what the windows add up to (GHSA-45v7-j48h-hc52). Work
+ * over a whole folder goes window by window instead, as `deleteExpunged` does.
  *
  * A folder holding no more than one window's worth of messages (`exists`, from
  * the SELECT) is searched in one round trip whatever its UID range: an answer
  * cannot list more UIDs than the folder holds, and UID ranges are sparse — a
  * long-lived folder's UIDNEXT runs into the millions, which would otherwise be
  * dozens of searches per run for a few thousand messages. A server answering
- * with more than it holds still meets the line cap and fails the folder.
+ * with more than it holds meets the cap in `boundedUidSearch`.
  */
 async function uidSearchWindowed(
   client: ImapFlow,
   exists: number,
-  query: Parameters<ImapFlow['search']>[0],
+  query: SearchObject,
   from: number,
   to: number,
-  options: { descending?: boolean, enough?: number } = {},
+  options: { descending?: boolean, enough: number },
 ): Promise<number[]> {
-  if (!Number.isFinite(to)) return uidSearch(client, { ...query, uid: `${from}:*` })
+  if (!Number.isFinite(to)) return boundedUidSearch(client, { ...query, uid: `${from}:*` })
   const found: number[] = []
   if (to < from) return found
-  if (exists <= SEARCH_UID_WINDOW) return uidSearch(client, { ...query, uid: `${from}:${to}` })
+  if (exists <= SEARCH_UID_WINDOW) return boundedUidSearch(client, query, { low: from, high: to })
   const windows = Math.ceil((to - from + 1) / SEARCH_UID_WINDOW)
   for (let i = 0; i < windows; i++) {
     const low = from + (options.descending ? windows - 1 - i : i) * SEARCH_UID_WINDOW
     const high = Math.min(to, low + SEARCH_UID_WINDOW - 1)
-    for (const uid of await uidSearch(client, { ...query, uid: `${low}:${high}` })) found.push(uid)
-    if (options.enough !== undefined && found.length >= options.enough) break
+    for (const uid of await boundedUidSearch(client, query, { low, high })) found.push(uid)
+    if (found.length >= options.enough) break
   }
   return found
+}
+
+/**
+ * Delete the rows whose message the server no longer has; answers how many.
+ *
+ * One window at a time, each deleted before the next is asked for, so memory
+ * holds one window's UIDs however large the folder is or claims to be. Windows
+ * come from the rows stored here, not from UIDNEXT: one with no rows has
+ * nothing to delete. A run cut off partway has deleted only what the server
+ * had already answered for.
+ */
+async function deleteExpunged(instance: AppInstance, client: ImapFlow, path: string, exists: number): Promise<number> {
+  const sql = await appDb()
+  // A folder that fits one answer is one window, as in `uidSearchWindowed`.
+  const windows = exists <= SEARCH_UID_WINDOW
+    ? await sql<Array<{ low?: string, high?: string }>>`
+        SELECT min(uid)::text AS low, max(uid)::text AS high
+        FROM app.mail_messages WHERE instance_id = ${instance.id} AND folder_path = ${path}`
+    : await sql<Array<{ low?: string, high?: string }>>`
+        SELECT min(uid)::text AS low, max(uid)::text AS high
+        FROM app.mail_messages WHERE instance_id = ${instance.id} AND folder_path = ${path}
+        GROUP BY uid / ${SEARCH_UID_WINDOW}::bigint ORDER BY min(uid)`
+
+  let deleted = 0
+  for (const window of windows) {
+    // No rows at all: `min` over nothing.
+    if (window.low === undefined || window.high === undefined) continue
+    const present = await boundedUidSearch(client, {}, { low: Number(window.low), high: Number(window.high) })
+    const result = await sql`
+      DELETE FROM app.mail_messages
+      WHERE instance_id = ${instance.id} AND folder_path = ${path}
+        AND uid BETWEEN ${window.low}::bigint AND ${window.high}::bigint
+        AND NOT (uid = ANY(${present}::bigint[]))`
+    deleted += result.count
+  }
+  return deleted
 }
 
 /**
@@ -530,6 +555,11 @@ async function uidSearchWindowed(
  * run; without it, the newest messages are re-read, which is where a person's
  * reading and flagging happens. Older flags may then lag — read state on a
  * year-old message is rarely the question.
+ *
+ * Written as they arrive, never collected whole: how many rows answer a FETCH
+ * is the server's choice, whatever was asked for (GHSA-45v7-j48h-hc52).
+ * imapflow reads no further while a row is being handled, so a slow write
+ * holds the server back rather than piling rows up.
  */
 async function refreshFlags(
   instance: AppInstance,
@@ -540,12 +570,10 @@ async function refreshFlags(
 ): Promise<void> {
   if (lastUid < 1) return
   const sql = await appDb()
-  const updates: Array<{ uid: number, flags: string[] }> = []
 
+  let messages: ReturnType<ImapFlow['fetch']>
   if (client.enabled.has('CONDSTORE') && highestModseq) {
-    for await (const message of client.fetch(`1:${lastUid}`, { uid: true, flags: true }, { uid: true, changedSince: BigInt(highestModseq) })) {
-      updates.push({ uid: message.uid, flags: flagList(message.flags) })
-    }
+    messages = client.fetch(`1:${lastUid}`, { uid: true, flags: true }, { uid: true, changedSince: BigInt(highestModseq) })
   }
   else {
     const rows = await sql<Array<{ uid: string }>>`
@@ -553,20 +581,41 @@ async function refreshFlags(
       WHERE instance_id = ${instance.id} AND folder_path = ${path}
       ORDER BY uid DESC LIMIT ${FLAG_REFRESH}`
     if (!rows.length) return
-    for await (const message of client.fetch(rows.map(r => Number(r.uid)), { uid: true, flags: true }, { uid: true })) {
-      updates.push({ uid: message.uid, flags: flagList(message.flags) })
+    messages = client.fetch(rows.map(r => Number(r.uid)), { uid: true, flags: true }, { uid: true })
+  }
+
+  let batch: FlagUpdate[] = []
+  let size = 0
+  for await (const message of messages) {
+    // IMAP flags are atoms — no spaces — so a space-joined string round-trips.
+    const flags = flagList(message.flags).join(' ')
+    batch.push({ uid: message.uid, flags })
+    size += flags.length
+    if (batch.length >= FLAG_BATCH || size >= FLAG_BATCH_CHARS) {
+      await storeFlags(instance, path, batch)
+      batch = []
+      size = 0
     }
   }
-  if (!updates.length) return
+  await storeFlags(instance, path, batch)
+}
 
-  // IMAP flags are atoms — no spaces — so a space-joined string round-trips.
+interface FlagUpdate {
+  uid: number
+  /** Space-joined. */
+  flags: string
+}
+
+async function storeFlags(instance: AppInstance, path: string, updates: FlagUpdate[]): Promise<void> {
+  if (!updates.length) return
+  const sql = await appDb()
   // Unchanged rows are skipped: Postgres writes a new row version even when the
   // value is equal, and without CONDSTORE nearly every row here is unchanged —
   // 500 rewrites per folder every run (#201). The comparison is order-sensitive,
   // which is why `flagList` sorts.
   await sql`
     UPDATE app.mail_messages m SET flags = string_to_array(v.flags, ' ')
-    FROM unnest(${updates.map(u => u.uid)}::bigint[], ${updates.map(u => u.flags.join(' '))}::text[]) AS v(uid, flags)
+    FROM unnest(${updates.map(u => u.uid)}::bigint[], ${updates.map(u => u.flags)}::text[]) AS v(uid, flags)
     WHERE m.instance_id = ${instance.id} AND m.folder_path = ${path} AND m.uid = v.uid
       AND m.flags IS DISTINCT FROM string_to_array(v.flags, ' ')`
 }
@@ -595,6 +644,8 @@ async function storeMessages(
     const batch = uids.slice(i, i + 100)
     // Keyed by UID: a server answering one UID twice would otherwise fail the
     // batch with 21000, as a duplicated folder does above; the later answer wins.
+    // Only UIDs asked for, so it holds a batch at most whatever the server sends.
+    const asked = new Set(batch)
     const byUid = new Map<number, ReturnType<typeof toRow>>()
     for await (const message of client.fetch(batch, {
       uid: true,
@@ -605,6 +656,7 @@ async function storeMessages(
       size: true,
       headers: ['references'],
     }, { uid: true })) {
+      if (!asked.has(message.uid)) continue
       const row = toRow(instance.id, path, uidvalidity, message)
       byUid.set(row.uid, row)
     }

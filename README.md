@@ -18,20 +18,20 @@
   <a href="https://railway.com/deploy/automata-or-whatsapp-telegram-sql-mcp?referralCode=HxrUPo&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway"></a>
 </p>
 
-# Automata — PostgreSQL, WhatsApp, Telegram & Email MCP Server
+# Automata — Open-Source MCP Access Control for WhatsApp, Telegram, PostgreSQL & Email
 
-Automata is a free, open-source PostgreSQL, WhatsApp, Telegram and email (IMAP)
-MCP server that connects Claude, ChatGPT, Cursor and other AI agents to your
-database, chats and mailbox. Every connector token is scoped table by table,
-chat by chat and folder by folder, so the AI sees only what you shared,
-whether you use the hosted version or self-host it.
+Automata is a free, open-source MCP access control layer for AI agents. It gives
+Claude, ChatGPT, Cursor, Grok, Meta Muse and other MCP clients scoped, revocable
+access to your WhatsApp, Telegram, PostgreSQL and email (IMAP). Every connector token
+is limited chat by chat, table by table and folder by folder, and to the tools you
+grant, so the AI sees and does only what you allow. Use the hosted version or
+self-host it.
 
 Many MCP servers give the AI everything the account can reach. Automata issues a
-connector token for one connection at a time and limits it to the actions,
-chats, email folders or tables you choose, so the AI sees only what you shared.
-It is for individuals and teams who want an AI assistant to read, search and
-(only if allowed) reply in their messages, mail or database. It is MIT-licensed:
-use the hosted version or run it yourself.
+separate connector token for each connection, which you can let expire, rotate or
+revoke. It is for individuals and teams who want an AI assistant to read and
+search their messages, database and mail, and to send messages or write to the
+database only if allowed. It is MIT-licensed.
 
 ### Why Automata: read-only and scoped by default
 
@@ -179,24 +179,35 @@ More: [email connection docs](https://www.getautomata.app/docs/connections/email
 
 ## MCP tools
 
-Automata has 26 MCP tools; a connection only exposes the tools for its kind. Full reference: <https://www.getautomata.app/docs/reference/mcp-tools>.
+Automata has 40 MCP tools; a connection only exposes the tools for its kind. Full reference: <https://www.getautomata.app/docs/reference/mcp-tools>.
 
 | Connector | Tool | What it does |
 |---|---|---|
 | WhatsApp | `get-connection-status` | Whether the account is paired and connected |
 | | `list-chats` | Chats in scope, most recently active first |
-| | `read-messages` | One chat's messages, newest first, paged, with optional date range |
+| | `read-messages` | One chat's messages, newest first, paged, with optional date range; a `cursor` to fetch only newer ones later |
 | | `search-messages` | Messages containing every word of a query |
-| | `send-text-message` | Send a text message (**write**) |
-| | `send-whatsapp-image` | Send a JPEG or PNG image with an optional caption (**write**) |
+| | `send-text-message` | Send a text message, with @mentions in groups (**write**) |
+| | `send-whatsapp-media` | Send up to 5 photos or documents (PDF, Office, text) with a caption (**write**) |
+| | `forward-whatsapp-message` | Forward a stored message, media included, to another chat (**write**) |
+| | `send-whatsapp-image` | Send one JPEG or PNG; kept for existing connectors, replaced by `send-whatsapp-media` (**write**) |
 | | `download-whatsapp-media` | The photo, video, voice note or file a message carries (opt-in) |
+| | `get-whatsapp-group-info` | A group's subject, description, settings, members and admins |
+| | `get-whatsapp-profile-picture` | A person's or group's current profile picture |
+| | `send-whatsapp-reaction` | React to a message with an emoji, or remove the reaction (**write**) |
+| | `send-whatsapp-poll` | Send a poll (**write**) |
+| | `send-whatsapp-location` | Send a map pin (**write**) |
+| | `mark-whatsapp-read` | Mark received messages as read (**write**, opt-in) |
 | Telegram | `get-telegram-status` | Whether the account is linked and online, and sync progress |
 | | `list-telegram-chats` | Synced chats in scope: private chats, groups, supergroups, channels |
-| | `read-telegram-messages` | One chat's messages, newest first, paged |
+| | `read-telegram-messages` | One chat's messages, newest first, paged; a `cursor` to fetch only newer ones later |
 | | `search-telegram-messages` | Messages and captions containing every word of a query |
 | | `send-telegram-message` | Send plain text to a chat, @username or phone number (**write**) |
-| | `send-telegram-image` | Send a JPEG or PNG photo with an optional caption (**write**) |
+| | `send-telegram-media` | Send up to 5 photos or documents (PDF, Office, text) with a caption (**write**) |
+| | `send-telegram-image` | Send one JPEG or PNG; kept for existing connectors, replaced by `send-telegram-media` (**write**) |
+| | `send-telegram-poll` | Send a poll, or a quiz that reveals the correct answer after voting (**write**) |
 | | `download-telegram-media` | The photo, video, voice message or file a message carries (opt-in) |
+| WhatsApp, Telegram | `create-upload-link` | A one-time link to upload a file from your device, for the media sends |
 | Email | `get-mailbox-status` | Which mailbox, whether sync works, when it last ran |
 | | `list-mail-folders` | Folders in scope with synced and unread counts |
 | | `list-emails` | Email headers, newest first, with filters |
@@ -209,6 +220,9 @@ Automata has 26 MCP tools; a connection only exposes the tools for its kind. Ful
 | | `describe-table` | Columns, keys, constraints, indexes and comments |
 | | `run-query` | One read-only query, paged; `explain: true` returns the plan instead |
 | | `run-statement` | One `INSERT` / `UPDATE` / `DELETE` / `MERGE`, rolled back if it exceeds a row cap (**write**) |
+| | `analyze-db-health` | Invalid, duplicate and unused indexes, wraparound, sequences near their limit, cache hit rate |
+| | `get-top-queries` | The costliest statements from `pg_stat_statements` (tokens with all tables only) |
+| | `explain-analyze` | Run a read query and return its plan with real timings (opt-in) |
 
 ## FAQ
 
@@ -219,7 +233,8 @@ chats, folders and tables you grant each connector token.
 
 **Is Automata free?**
 Yes. The code is MIT-licensed and free to self-host. The hosted version has a
-free plan with one connection, one connector token and one user; Pro has
+free plan with five connections, five connector tokens, one user and 10,000
+tool calls a week; Pro has
 unlimited connections and tokens and starts with a 7-day trial.
 
 **Does it use the official WhatsApp Business API?**
@@ -295,7 +310,8 @@ allow.
 ## Hosted plans
 
 [Sign up at mcp.getautomata.app](https://mcp.getautomata.app/signup). Free
-covers one connection, one connector token and one user, with telemetry always
+covers five connections, five connector tokens, one user and 10,000 tool calls
+a week, with telemetry always
 on, only recent WhatsApp history imported and Telegram history back 90 days. Pro is $19/month after a 7-day
 trial, with unlimited connections and tokens and five users included ($10/user
 after).

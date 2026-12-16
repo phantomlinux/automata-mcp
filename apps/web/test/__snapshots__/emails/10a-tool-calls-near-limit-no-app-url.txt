@@ -1,0 +1,22 @@
+Subject: your organization has used 8,000 of its 10,000 tool calls this week
+Preview: Connectors stop answering when the weekly limit is reached, until Monday.
+
+USAGE
+
+Your connectors are close to this week’s limit.
+
+your organization has used 8,000 of the 10,000 tool calls its plan includes each week. Once it reaches 10,000, every connector answers with an error until the week starts again.
+
+Used this week: 8,000 of 10,000
+Starts again: Monday, 14 Dec 2026, 00:00 UTC
+
+Upgrading removes the weekly limit.
+
+Open Billing in Automata to see plans.
+
+---
+
+This notice goes out once a week at most, to the organization’s admins.
+
+--
+You’re getting this because you’re an admin of your organization on Automata.

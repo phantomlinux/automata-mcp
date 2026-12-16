@@ -66,11 +66,35 @@ export interface BillingSummary {
   billedSeats: number
 }
 
+/**
+ * A promotion code that can be applied to anyone's Checkout, and what it takes
+ * off. Read from Stripe, never from configuration: the web app names the code
+ * (NUXT_PROMO), Stripe says whether it exists and what it is worth.
+ */
+export interface PromotionSummary {
+  code: string
+  percentOff?: number
+  /** Smallest currency unit, with `currency`. */
+  amountOff?: number
+  currency?: string
+  duration: 'once' | 'repeating' | 'forever'
+  durationInMonths?: number
+}
+
+/** How long a promotion lookup (found or not) is kept. A code made in Stripe after NUXT_PROMO shows up within this. */
+const PROMOTION_TTL_MS = 5 * 60_000
+
+/** A duration the price display can word; Stripe's type leaves room for new ones. */
+function isKnownDuration(duration: string): boolean {
+  return duration === 'once' || duration === 'repeating' || duration === 'forever'
+}
+
 export class Billing {
   readonly #sql: Sql
   readonly #settings?: StripeSettings
   readonly #appUrl: string
   readonly #stripe?: Stripe
+  readonly #promotions = new Map<string, { at: number, value?: { id: string, summary: PromotionSummary } }>()
 
   constructor(sql: Sql, settings: StripeSettings | undefined, appUrl: string) {
     this.#sql = sql
@@ -154,8 +178,15 @@ export class Billing {
    * customer who has ever held a subscription has had theirs. An organization
    * already holding a live subscription is refused — a second Checkout would
    * bill it twice.
+   *
+   * `promotionCode` (the web app's running promotion) is applied for the
+   * customer when Stripe has it as an active code open to everyone. Stripe
+   * refuses `discounts` beside `allow_promotion_codes`, so an applied code
+   * replaces the code field. Anything wrong with it — unknown, inactive,
+   * restricted, the lookup failing, or Checkout refusing it — falls back to the
+   * code field: a promotion must never stand between someone and paying.
    */
-  async checkout(orgId: string, adminEmail: string): Promise<string> {
+  async checkout(orgId: string, adminEmail: string, promotionCode?: string): Promise<string> {
     const { stripe, settings } = this.#client()
     const org = await this.#org(orgId)
     const customer = await this.#ensureCustomer(org, adminEmail)
@@ -175,8 +206,18 @@ export class Billing {
     const seats = billableSeats(await memberCount(this.#sql, orgId))
     const trial = existing.length === 0 && !org.trial_used
 
-    try {
-      const session = await stripe.checkout.sessions.create({
+    let promotion: string | undefined
+    if (promotionCode) {
+      try {
+        promotion = (await this.#promotion(promotionCode))?.id
+        if (!promotion) console.warn(`[billing] promotion code ${promotionCode} is not an active code open to everyone; Checkout shows the code field instead`)
+      }
+      catch (error) {
+        console.error(`[billing] promotion code lookup failed, Checkout shows the code field instead: ${describeError(error)}`)
+      }
+    }
+
+    const create = (discount: string | undefined) => stripe.checkout.sessions.create({
         mode: 'subscription',
         customer,
         client_reference_id: orgId,
@@ -186,23 +227,79 @@ export class Billing {
         ],
         // Card upfront even for the trial, so day 8 charges without asking.
         payment_method_collection: 'always',
-        // A promotion code field on the Checkout page, for comps and promos.
-        // Codes and their coupons are created in the Stripe dashboard.
-        allow_promotion_codes: true,
+        // The running promotion, applied; else a promotion code field on the
+        // Checkout page, for comps and promos. Codes and their coupons are
+        // created in the Stripe dashboard. Stripe takes one or the other.
+        ...(discount ? { discounts: [{ promotion_code: discount }] } : { allow_promotion_codes: true }),
         subscription_data: {
           metadata: { org_id: orgId },
           ...(trial ? { trial_period_days: TRIAL_DAYS } : {}),
         },
         metadata: { org_id: orgId },
+        // Both return to Billing, marked, so the web app can tell a return
+        // from Checkout from an ordinary visit: during first-run setup either
+        // one carries on to onboarding rather than leaving the user there.
         success_url: `${this.#appUrl}/billing?checkout=success`,
-        cancel_url: `${this.#appUrl}/billing`,
+        cancel_url: `${this.#appUrl}/billing?checkout=cancelled`,
       })
+
+    try {
+      let session: Stripe.Checkout.Session
+      try {
+        session = await create(promotion)
+      }
+      catch (error) {
+        // A code can carry restrictions (first purchase, minimum amount) this
+        // customer fails. Stripe says so here; go on without it.
+        if (!promotion || !(error instanceof Stripe.errors.StripeInvalidRequestError)) throw error
+        console.warn(`[billing] Checkout refused promotion code ${promotionCode}, retrying with the code field: ${describeError(error)}`)
+        session = await create(undefined)
+      }
       if (!session.url) throw new Error('Checkout session has no url')
       return session.url
     }
     catch (error) {
       stripeFailed('create checkout session', error)
     }
+  }
+
+  /** The promotion `code` is worth, when it is an active code anyone may use. Throws when Stripe can't be asked. */
+  async promotion(code: string): Promise<PromotionSummary | undefined> {
+    try {
+      return (await this.#promotion(code))?.summary
+    }
+    catch (error) {
+      stripeFailed('look up promotion code', error)
+    }
+  }
+
+  async #promotion(code: string): Promise<{ id: string, summary: PromotionSummary } | undefined> {
+    const key = code.toUpperCase()
+    const cached = this.#promotions.get(key)
+    if (cached && Date.now() - cached.at < PROMOTION_TTL_MS) return cached.value
+
+    const { stripe } = this.#client()
+    const [found] = (await stripe.promotionCodes.list({ code, active: true, limit: 1, expand: ['data.promotion.coupon.applies_to'] })).data
+    const coupon = found?.promotion.coupon
+    // Only a code anyone may redeem: one bound to a customer, or a coupon
+    // limited to some products, would be advertised to people it won't serve.
+    const usable = found && !found.customer && !found.customer_account
+      && coupon && typeof coupon === 'object' && coupon.valid && !coupon.applies_to?.products?.length
+      && (coupon.percent_off || coupon.amount_off) && isKnownDuration(coupon.duration)
+    const value = usable
+      ? {
+          id: found.id,
+          summary: {
+            code: found.code,
+            ...(coupon.percent_off ? { percentOff: coupon.percent_off } : {}),
+            ...(coupon.amount_off ? { amountOff: coupon.amount_off, currency: coupon.currency ?? undefined } : {}),
+            duration: coupon.duration as PromotionSummary['duration'],
+            ...(coupon.duration_in_months ? { durationInMonths: coupon.duration_in_months } : {}),
+          },
+        }
+      : undefined
+    this.#promotions.set(key, { at: Date.now(), value })
+    return value
   }
 
   /** A Customer Portal session: card, invoices, cancel. */

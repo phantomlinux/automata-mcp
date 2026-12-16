@@ -54,14 +54,21 @@ RUN pnpm install --frozen-lockfile --prod --filter telegram-bridge...
 FROM node:22.23.2-alpine AS node22
 FROM redis:8.2.9-alpine AS redis
 
-FROM ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.5.1@sha256:27ac44d7b6a31d8df585ace63039555e27339fa847b80afde6b9f438045b6fe2 AS runtime
+FROM ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.6.6@sha256:194c3c5641aff57badd5b387142960e9658e72e270dfa259a65c9183ca3c3ebc AS runtime
 
 ARG S6_OVERLAY_VERSION=3.2.3.2
 ARG S6_OVERLAY_NOARCH_SHA256=5379750ed30a84bbd2e2dd74847ba6b5bd29cd0b2e3ea2ec58049b57eb2eda12
 # linux/amd64 only, like the other published images.
 ARG S6_OVERLAY_X86_64_SHA256=e6befcc96a437a3831386ecfc51808c5d3e939dc5fe3c02ae9284599e8aa2408
 
-RUN apk add --no-cache postgresql16 postgresql16-client postgresql16-contrib xz \
+# Postgres stays on 16: /data/postgres of every existing install is a 16
+# cluster, and a newer major refuses to open it (needs pg_upgrade). The base
+# moved to Alpine 3.25 (reforged 3.5.0), which ships only postgresql17+, so the
+# three packages come from 3.24 under a repository tag; their dependencies still
+# resolve from 3.25.
+RUN echo "@pg16 https://cdn.alpinelinux.org/v3.24/main" >> /etc/apk/repositories \
+ && echo "@pg16 https://cdn.alpinelinux.org/v3.24/community" >> /etc/apk/repositories \
+ && apk add --no-cache postgresql16@pg16 postgresql16-client@pg16 postgresql16-contrib@pg16 xz \
  && cd /tmp \
  && wget -q https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz \
  && wget -q https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-x86_64.tar.xz \
@@ -91,7 +98,7 @@ COPY docker/aio/rootfs/ /
 # Fails the build, not the first boot, if a copied binary cannot run here.
 RUN /opt/node22/bin/node --version \
  && redis-server --version \
- && postgres --version \
+ && postgres --version | grep -q "(PostgreSQL) 16\." \
  && pg_isready --version
 
 # NITRO_PORT is deliberately not set, as in apps/web/Dockerfile: the web app

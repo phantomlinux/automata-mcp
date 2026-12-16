@@ -1,6 +1,6 @@
 import type { Sql, TransactionSql } from 'postgres'
 import type { McpScope } from './mcp-scope'
-import { sqlRefs, type SqlRefs } from './sql-refs.ts'
+import { emptyRefs, sqlRefs, type SqlRefs } from './sql-refs.ts'
 
 /**
  * What a caller-supplied SQL statement is allowed to touch.
@@ -22,6 +22,12 @@ import { sqlRefs, type SqlRefs } from './sql-refs.ts'
  *     when no parameters are passed (`src/index.js:119-126`), which runs
  *     everything after a semicolon. One smuggled statement is a full bypass.
  *
+ *   - **Some positions never appear in EXPLAIN output**, so the statement's own
+ *     text is the only place a call there can be seen, VOLATILE ones included:
+ *     `LIMIT` / `OFFSET`, `ON CONFLICT … DO UPDATE SET`, MERGE's actions and
+ *     window frame offsets. `sql-refs.ts` misreading the text is therefore a
+ *     bypass on its own, with no second check behind it.
+ *
  * And what is *not* closed, which must stay documented rather than quietly
  * assumed away:
  *
@@ -31,6 +37,10 @@ import { sqlRefs, type SqlRefs } from './sql-refs.ts'
  *   - **A superuser role.** It can reach anything through a function the
  *     planner cannot see into. `probePgConnection` detects this so the UI can
  *     say so; the allowlist cannot make it untrue.
+ *   - **CHECK constraints on a write.** Storing into an allowed table runs its
+ *     constraints and its columns' domain checks, whatever function they call.
+ *     Those are the owner's rules for that table, like its triggers; only a
+ *     conversion the statement itself asks for is refused.
  *   - **Foreign tables.** A `Foreign Scan` names the local foreign table, not
  *     the remote object behind it.
  *
@@ -44,6 +54,7 @@ const EXPRESSION_KEYS = [
   'Recheck Cond', 'Hash Cond', 'Merge Cond', 'TID Cond', 'Sort Key',
   'Group Key', 'Presorted Key', 'Function Call', 'Table Function Call',
   'Conflict Filter', 'Order By', 'Hash Key', 'Cache Key', 'Repeatable Seed',
+  'Sampling Parameters', 'Run Condition',
 ]
 
 /**
@@ -52,7 +63,6 @@ const EXPRESSION_KEYS = [
  */
 const CATALOG_DENYLIST = new Set([
   'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file',
-  'lo_import', 'lo_export', 'lo_get', 'lo_put',
   'pg_terminate_backend', 'pg_cancel_backend', 'pg_reload_conf', 'pg_rotate_logfile',
   'pg_logical_slot_get_changes', 'pg_logical_slot_peek_changes',
   'pg_create_logical_replication_slot', 'pg_drop_replication_slot',
@@ -86,10 +96,28 @@ const CATALOG_DENYLIST = new Set([
  */
 const XML_EXPORT_RE = /_to_xml/
 
+/**
+ * Every large-object builtin: `lo_get`, `lo_open`, `lo_unlink`, … and the two
+ * spelled without the underscore. Large objects belong to no table, so a scope
+ * cannot cover one, and their ids are listed in `pg_largeobject_metadata`. A
+ * pattern for the same reason as above: naming four let the descriptor calls
+ * (`loread(lo_open(…))`) read, overwrite and delete them.
+ */
+const LARGE_OBJECT_RE = /^(lo_|loread$|lowrite$)/
+
 /** A builtin that reads or writes outside the query's own relations. */
 export function reachesOutside(name: string): boolean {
-  return CATALOG_DENYLIST.has(name) || XML_EXPORT_RE.test(name)
+  return CATALOG_DENYLIST.has(name) || XML_EXPORT_RE.test(name) || LARGE_OBJECT_RE.test(name)
 }
+
+/**
+ * Builtins that convert text to a type the statement need not write as one: a
+ * column's (`jsonb_populate_record(t, …)`), one in a column list, or one named
+ * in a string (`pg_input_is_valid('x', 'email')`, or a type's own input function,
+ * `domain_in('x', 'email'::regtype, -1)`). With one of these, any domain in the
+ * database may be meant.
+ */
+const CONVERTS_UNSEEN_RE = /populate_record|_to_record|^pg_input_|^xmltable$|^json_table$|^(record|domain|array|range|multirange)_in$/
 
 /**
  * Catalog relations that hold something other than schema, refused for a token
@@ -168,7 +196,7 @@ export function readPlan(queryPlan: unknown): PlanFacts {
   }
 
   const relations: PlanRelation[] = []
-  const refs: SqlRefs = { calls: [], operators: [], identifiers: [], opaque: false }
+  const refs = emptyRefs()
   const modifyOperations: string[] = []
   let rootIsModify = false
   let unfilteredWriteTarget: string | undefined
@@ -330,7 +358,14 @@ export function assertIsModify(facts: PlanFacts, allowWholeTable = false): void 
  *   - **casts** backed by such a function, when the statement names the target
  *     type or the cast can apply implicitly (`castcontext` `i`/`a`), since then
  *     no type name need appear at all.
- *   - **`U&"…" UESCAPE`**: an escape this reader does not decode.
+ *   - **conversions to a domain** whose CHECK calls such a function, or to a type
+ *     containing one. Whether the conversion succeeds says what the function
+ *     read, and its error can carry more.
+ *   - **fields** (`(row).name`, `alias.name`) that such a function answers for:
+ *     PostgreSQL runs `name(row)` when there is no such column. A name after a
+ *     row alias counts only against functions taking a row, or every
+ *     `p.is_admin` would be refused beside an `is_admin(uuid)`.
+ *   - **`opaque` text**: a construct `sql-refs.ts` does not interpret.
  *
  * The references come from `sql-refs.ts`'s tokenizer, over the statement text
  * and over the plan's expressions. Over-collecting is free: a name that
@@ -338,7 +373,7 @@ export function assertIsModify(facts: PlanFacts, allowWholeTable = false): void 
  */
 export async function assertFunctionsSafe(tx: TransactionSql, refs: SqlRefs, checked?: SqlRefs): Promise<void> {
   if (refs.opaque) {
-    refuse('This connector will not run a statement with a U&"…" UESCAPE identifier: it cannot tell which function or table that names. Write the name plainly.')
+    refuse(`This connector will not run that statement: ${refs.opaque}`)
   }
 
   // The plan pass hands the text pass's refs as `checked`: only what is new is
@@ -349,26 +384,52 @@ export async function assertFunctionsSafe(tx: TransactionSql, refs: SqlRefs, che
     return [...new Set(list)].filter(item => !skip.has(item))
   }
   const names = fresh(refs.calls, checked?.calls)
+  // Text pass only; the plan pass never collects them.
+  const rowFields = fresh(refs.attributes.ofRow)
+  const valueFields = fresh(refs.attributes.ofValue)
   const operators = fresh(refs.operators, checked?.operators)
   const identifiers = fresh(refs.identifiers, checked?.identifiers)
   const implicitCasts = !checked
+  const types = fresh(refs.types, checked?.types)
+  // `t(x)` and `(x).t` convert too, though never to a table's row type — which
+  // is what `INSERT INTO t (…)` would otherwise look like.
+  const typeCalls = [...names, ...valueFields]
+  // hstore's `#=` is its populate_record.
+  const anyType = names.some(name => CONVERTS_UNSEEN_RE.test(name)) || operators.includes('#=')
 
-  const denied = names.find(name => reachesOutside(name.toLowerCase()))
+  const denied = [...names, ...rowFields, ...valueFields].find(name => reachesOutside(name.toLowerCase()))
   if (denied) {
     refuse(`This connector will not run a query that calls ${denied}(). It reaches outside the tables this token is scoped to.`)
   }
-  if (!names.length && !operators.length && !identifiers.length && !implicitCasts) return
+  if (!names.length && !rowFields.length && !valueFields.length && !operators.length && !identifiers.length && !types.length && !implicitCasts) return
 
   // One round trip to the user's server, not three: each arm finds at most one
   // offender. Calls outside pg_catalog sort before SECURITY DEFINER builtins so
   // the refusal names the likelier cause.
-  const [found] = await tx<Array<{ kind: 'call' | 'operator' | 'cast', nspname: string, proname: string, prosecdef: boolean, detail: string }>>`
+  const [found] = await tx<Array<{ kind: 'call' | 'field' | 'operator' | 'cast' | 'domain', nspname: string, proname: string, prosecdef: boolean, detail: string }>>`
     (SELECT 'call'::text AS kind, n.nspname, p.proname, p.prosecdef, ''::text AS detail
      FROM pg_catalog.pg_proc p
      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
      WHERE p.proname = ANY (${names}::text[])
        AND (n.nspname <> 'pg_catalog' OR p.prosecdef)
      ORDER BY n.nspname = 'pg_catalog'
+     LIMIT 1)
+    UNION ALL
+    (SELECT 'field', n.nspname, p.proname, p.prosecdef, p.proname::text
+     FROM pg_catalog.pg_proc p
+     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     -- The type one argument is matched against; a VARIADIC one takes elements.
+     JOIN pg_catalog.pg_type t
+       ON t.oid = CASE WHEN p.pronargs = 1 AND p.provariadic <> 0 THEN p.provariadic ELSE p.proargtypes[0] END
+     LEFT JOIN pg_catalog.pg_type base ON base.oid = t.typbasetype
+     WHERE p.proname = ANY (${[...rowFields, ...valueFields]}::text[])
+       AND p.pronargs >= 1
+       AND p.pronargs - p.pronargdefaults <= 1
+       AND (n.nspname <> 'pg_catalog' OR p.prosecdef)
+       AND (p.proname = ANY (${valueFields}::text[])
+         OR t.typtype = 'c'
+         OR base.typtype IN ('c', 'd')
+         OR t.typname IN ('record', 'any', 'anyelement', 'anynonarray', 'anycompatible', 'anycompatiblenonarray'))
      LIMIT 1)
     UNION ALL
     (SELECT 'operator', n.nspname, p.proname, p.prosecdef, o.oprname::text
@@ -391,6 +452,37 @@ export async function assertFunctionsSafe(tx: TransactionSql, refs: SqlRefs, che
        AND (l.lanname NOT IN ('c', 'internal') OR p.prosecdef)
        AND ((${implicitCasts} AND c.castcontext IN ('i', 'a')) OR t.typname = ANY (${identifiers}::text[]))
      LIMIT 1)
+    UNION ALL
+    -- Domains whose CHECK uses a function this gate would refuse, then every
+    -- type that contains one: its array, a domain, range or composite over it, a
+    -- table with such a column, or a domain whose CHECK converts to it.
+    (WITH RECURSIVE checked_type AS (
+       SELECT con.contypid AS oid
+       FROM pg_catalog.pg_constraint con
+       JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_constraint'::regclass AND d.objid = con.oid
+       LEFT JOIN pg_catalog.pg_operator o ON d.refclassid = 'pg_catalog.pg_operator'::regclass AND o.oid = d.refobjid
+       JOIN pg_catalog.pg_proc p ON p.oid = CASE WHEN d.refclassid = 'pg_catalog.pg_proc'::regclass THEN d.refobjid ELSE o.oprcode END
+       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+       WHERE (${anyType} OR cardinality(${[...types, ...typeCalls]}::text[]) > 0)
+         AND con.contypid <> 0
+         AND n.nspname <> 'pg_catalog'
+         AND (l.lanname NOT IN ('c', 'internal') OR p.prosecdef)
+       UNION
+       SELECT coalesce(rel.reltype, con.contypid, d.objid)
+       FROM checked_type x
+       JOIN pg_catalog.pg_depend d ON d.refclassid = 'pg_catalog.pg_type'::regclass AND d.refobjid = x.oid
+       LEFT JOIN pg_catalog.pg_class rel ON d.classid = 'pg_catalog.pg_class'::regclass AND rel.oid = d.objid
+       LEFT JOIN pg_catalog.pg_constraint con ON d.classid = 'pg_catalog.pg_constraint'::regclass AND con.oid = d.objid
+       WHERE d.classid IN ('pg_catalog.pg_type'::regclass, 'pg_catalog.pg_class'::regclass, 'pg_catalog.pg_constraint'::regclass)
+     )
+     SELECT 'domain', n.nspname, ''::name, false, t.typname::text
+     FROM checked_type x
+     JOIN pg_catalog.pg_type t ON t.oid = x.oid
+     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+     WHERE ${anyType} OR t.typname = ANY (${types}::text[])
+       OR (t.typtype <> 'c' AND t.typname = ANY (${typeCalls}::text[]))
+     LIMIT 1)
     LIMIT 1`
   if (!found) return
 
@@ -404,6 +496,12 @@ export async function assertFunctionsSafe(tx: TransactionSql, refs: SqlRefs, che
         )
       }
       refuse(`This connector will not run a query that calls ${found.proname}(): it is SECURITY DEFINER and runs with privileges this token was not granted.`)
+    case 'field':
+      refuse(
+        `This connector will not run this query: .${found.detail} can call ${found.nspname}.${found.proname}(), `
+        + 'a user-defined function this connector cannot check against this token\'s allowed tables. '
+        + `If ${found.detail} is a column, write it without the table name or alias in front.`,
+      )
     case 'operator':
       refuse(
         `This connector will not run a query that uses the operator ${found.detail}: it calls ${found.nspname}.${found.proname}(), `
@@ -414,11 +512,37 @@ export async function assertFunctionsSafe(tx: TransactionSql, refs: SqlRefs, che
         `This connector will not run this query: a cast to ${found.detail} calls ${found.nspname}.${found.proname}(), `
         + 'a user-defined function this connector cannot check against this token\'s allowed tables.',
       )
+    case 'domain':
+      refuse(
+        `This connector will not run this query: it can convert a value to ${found.nspname}.${found.detail}, `
+        + 'whose CHECK constraint calls a user-defined function this connector cannot check against this token\'s allowed tables. '
+        + 'Compare with plain text or number values instead.',
+      )
     default: {
       // Exhaustive without importing #shared (plain-Node tests load this file).
       const unknownKind: never = found.kind
       throw new Error(`unhandled refusal kind ${String(unknownKind)}`)
     }
+  }
+}
+
+/**
+ * Refuse a table-scoped token the functions that return other sessions' text.
+ *
+ * Runs on the statement text **before** EXPLAIN and again on the plan. Before,
+ * because the planner evaluates a STABLE function in `LIMIT` to estimate it, and
+ * the cast error of `LIMIT pg_stat_get_backend_activity(1)::int` carries the
+ * text. Again, because `pg_stat_activity` names the function only in its plan:
+ * a bare Function Scan with no relation for `assertRelationsInScope` to check.
+ */
+export function assertNoSessionText(refs: SqlRefs, scope: McpScope): void {
+  if (scope.allTables) return
+  const found = [...refs.calls, ...refs.attributes.ofValue].find(n => SCOPED_CONTENT_FUNCTIONS.has(n.toLowerCase()))
+  if (found) {
+    refuse(
+      `This connector token is scoped to specific tables, so it will not run a query that calls ${found}(): `
+      + 'it returns the text of other sessions\' queries, which can quote values from any table.',
+    )
   }
 }
 
@@ -443,16 +567,6 @@ export async function assertRelationsInScope(
   scope: McpScope,
 ): Promise<void> {
   if (scope.allTables) return
-
-  // Before the empty-relations shortcut: `pg_stat_activity` plans to a bare
-  // Function Scan with no relation at all.
-  const contentFunction = facts.refs.calls.find(n => SCOPED_CONTENT_FUNCTIONS.has(n.toLowerCase()))
-  if (contentFunction) {
-    refuse(
-      `This connector token is scoped to specific tables, so it will not run a query that calls ${contentFunction}(): `
-      + 'it returns the text of other sessions\' queries, which can quote values from any table.',
-    )
-  }
 
   if (facts.relations.length === 0) return
 

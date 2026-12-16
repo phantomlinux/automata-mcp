@@ -6,7 +6,7 @@
 - utils/mcp-auth.ts resolveMcpAuth() — the token-killing paths (revoked, pending request, expired, holder/instance gone, no membership, left org, unassigned member, unsupported kind, missing creds) + entitlements.mcpLimitRefusal (org limit).
 - utils/mcp-scope.ts — literal chat scope (isChatAllowed / expandChat). read-messages reads only literal in-scope JIDs.
 - utils/net-guard.ts assertPublicUrl; utils/send-image.ts pinned dial pattern; utils/deadline.ts.
-- db/migrations.ts (append-only, next = 0034); lease pattern = conditional UPDATE (unpaired-reaper, whatsapp_group_scans).
+- db/migrations.ts (append-only); lease pattern = conditional UPDATE (unpaired-reaper, whatsapp_group_scans).
 - Tests: node --test over import-free .ts modules (type stripping). No lint config in repo; typecheck = nuxt typecheck.
 
 ## Shape A (rejected): per-connection webhook + Redis/in-memory queue
@@ -17,7 +17,7 @@ instances.webhook_url/... columns, its own chat allowlist as the scope, Redis li
 ## Shape B (chosen): per-TOKEN webhook, Postgres outbox with serialized, leased claims
 Why per token: scope (chat_jids, tools), revocation, expiry, holder membership, assignment all live on the token, and the woken agent reads with that token. Delivery re-runs exactly the resolveMcpAuth decision for that token id -> one rule, one place.
 
-### Data model (migration 0034_message_webhooks)
+### Data model (migration 0037_message_webhooks)
 app.message_webhooks  (one per token)
   token_id PK -> mcp_tokens ON DELETE CASCADE; instance -> instances ON DELETE CASCADE
   url, auth_header_name, auth_header_value (secret, plain column like other secrets, never projected), signing_secret (whsec_..., shown once)
@@ -84,13 +84,13 @@ Payload: {type:"whatsapp.messages.new", eventId, connectionId, chatJid, since, u
 - Plan/org limits: keep defaults (3 enabled per connection, 10 per org), deployment-wide, documented as operator-configurable.
 - Token rotation rotates the webhook's signing secret in the same transaction (`rotateWebhookSecretIn` inside `rotateToken`); webhook keeps delivering with the new secret. Returned once to a manager (`webhookSigningSecret`); the holder gets `webhookSecretRotated: true` only (they never see webhook secrets).
 
-## What wakes + minimum interval (migrations 0035, 0036)
-- **Every-message mode removed (0036, 16 Dec): it spams a chat bot.** Webhooks that were in it became waking ones (default word if they had none). `trigger_mode` stays as an unread column so an older build can still save; API `triggerMode: "all"` is refused.
+## What wakes + minimum interval (migrations 0038, 0039)
+- **Every-message mode removed (0039, 16 Dec): it spams a chat bot.** Webhooks that were in it became waking ones (default word if they had none). `trigger_mode` stays as an unread column so an older build can still save; API `triggerMode: "all"` is refused.
 - Columns on `message_webhooks`: `wake_words` jsonb (≤ 20), `mentions_me` (default true), `min_interval_seconds` (10..86400, column default 10 = DEBOUNCE). A new webhook gets ["mata"] and 300 from the code (`DEFAULT_WAKE_WORDS`, `DEFAULT_MIN_INTERVAL_SECONDS`); existing ones keep their interval.
 - Ingress: `extractMessageItems` (core) keeps fromMe items plus in-memory `text` (conversation / extendedText / image+video captions after unwrapping), `mentioned` (row + node `contextInfo.mentionedJid`, bare) and `key.id`.
 - `messageTriggers`: wake word (whole word, Unicode edges; substring for unspaced scripts without Latin letters) incl. fromMe but never `sentByApp`, or (mentionsMe, !fromMe) a mention of an own id.
 - Own ids: `ownerJid` from `"Instance"` + LID via `lidLinks().lidOf` and `readOwnLid` (newest fromMe group row with a LID in `participant` or `participantAlt`, 3 s timeout); cached 10 min (1 min while incomplete). Enqueue waits ≤ 1.5 s for them, then queues an undecidable mention; delivery decides, retrying while the ids stay unknown.
-- App's own sends: `app.message_webhook_own_sends` (instance, message_id), written by send-text-message / send-whatsapp-image (`noteOwnSend`), pruned after 2 days; read at enqueue and at the delivery check.
+- App's own sends: `app.message_webhook_own_sends` (instance, message_id), written for every WhatsApp send (`postEvolutionSend` → `noteOwnSend`), pruned after 2 days; read at enqueue and at the delivery check.
 - Enqueue: one query for the connection's live enabled webhooks, then per webhook `hintsFrom(items, accepts)` and one INSERT per (webhook, chat). Non-triggering messages queue nothing; `count` = triggering messages.
 - Delivery check: `readChatMessagesSince` (the chat's rows since `first_message_at − 1 s`, 200 a page, ≤ 5,000, fromMe included, read-only, 5 s timeout, cancellable) re-evaluated with the webhook's current settings; none triggers → dropped.
 - Interval, per (webhook, chat): new column `first_claimed_at` (set on first claim only). Enqueue due_at adds `max(first_claimed_at of not-dropped rows within interval) + interval`. The claim (advisory-locked) refuses an `attempts = 0` row while another not-dropped row of the chat was first-claimed within the interval — covers an enqueue whose snapshot missed a claim committing concurrently. Folding stays on the `attempts = 0` pending index, so later triggers fold into one row (M1 intact: never into a claimed row), new id per notice.

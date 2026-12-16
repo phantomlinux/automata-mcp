@@ -37,9 +37,9 @@ cut that short.
 | Process | Version | Listens on (inside the container) |
 |---|---|---|
 | Web app | this release | `3000`, or `$PORT` — the only port to publish |
-| Postgres | 16 (Alpine's `postgresql16`) | loopback, port `5432` |
+| Postgres | 16 (Alpine 3.24's `postgresql16`) | loopback, port `5432` |
 | Redis | 8.2.9 | `127.0.0.1:6379` |
-| Evolution API | 3.5.1 ([evolution-api-reforged](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged)) | `18080` |
+| Evolution API | 3.6.6 ([evolution-api-reforged](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged)) | `18080` |
 | Telegram bridge | this release | `18095` |
 
 The image is built on Evolution's own image, so Evolution runs exactly as it
@@ -87,6 +87,7 @@ ignored. `PORT` is the one extra; it has no line there.
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | Telegram — from <https://my.telegram.org>, both or neither. Without them the app tells an admin what to set. See [Telegram connections](telegram.md). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TLS`, `MAIL_FROM`, `MAIL_FROM_NAME` | [connection alerts](alerts.md), invitation, email-verification and password-reset emails. Without `SMTP_HOST`, verification is off (unless `EMAIL_VERIFICATION=required`) and passwords cannot be reset from the app |
 | `OPS_ALERT_EMAIL` | where reconnect loops and stuck sessions on this container's Evolution are reported — see [Telling the operator about a reconnect loop or a stuck session](alerts.md#telling-the-operator-about-a-reconnect-loop-or-a-stuck-session); needs SMTP |
+| `STATUS_NOTE` | a banner at the top of every page while set — outages, maintenance. Plain text; change it and restart the container |
 | `ALLOW_PRIVATE_TARGETS` | `true` lets connections reach private and loopback addresses — see below |
 | `SIGNUP`, `SIGNUP_CODE` | who can create an account — see [Who can sign up](#who-can-sign-up) |
 | `EMAIL_VERIFICATION` | `auto` / `required` / `off` — see [Email verification](#email-verification) |
@@ -175,7 +176,7 @@ on.
 | `web` | `ghcr.io/ju-li/automata-mcp-web:1` | — | `WEB_PORT` → 3000 |
 | `postgres` | `postgres:16.15-alpine` | — | no |
 | `redis` | `redis:8.2.9-alpine` | `whatsapp` | no |
-| `evolution` | `ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.5.1` (digest-pinned) | `whatsapp` | no |
+| `evolution` | `ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.6.6` (digest-pinned) | `whatsapp` | no |
 | `telegram-bridge` | `ghcr.io/ju-li/automata-mcp-telegram-bridge:1` | `telegram` | no |
 
 Only the web app is published. Everything else, including the webhooks

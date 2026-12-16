@@ -33,14 +33,14 @@ const route = useRoute()
 const { user, onboarding, refresh: refreshSession } = useSession()
 
 const connectionId = computed(() => typeof route.query.connection === 'string' ? route.query.connection : undefined)
-const kind = ref<InstanceKind | undefined>(kindFromQuery(route.query.kind))
+const kind = ref<InstanceKind>()
 // "Delete and try again" on the scan step removes the connection and comes back
 // here with `?kind=` (same page load, so the run goes on): the form, for the
 // connector just removed. Not cleared when absent — Back within the run keeps it.
 watch(() => route.query.kind, (value) => {
   const picked = kindFromQuery(value)
   if (picked) kind.value = picked
-})
+}, { immediate: true })
 
 // Keyed on the id, so the step that adds `?connection=` fetches it, and no id
 // asks nothing (a `useFetch` that starts not-immediate never wakes up).

@@ -88,6 +88,8 @@ services:
       # Where reconnect loops and stuck sessions on this deployment's
       # Evolution are reported.
       NUXT_OPS_ALERT_EMAIL: ${OPS_ALERT_EMAIL:-}
+      # Banner on every page while set (outages, maintenance). Plain text.
+      NUXT_PUBLIC_STATUS_NOTE: ${STATUS_NOTE:-}
 
       # MCP rate limits, per minute; 0 = off. See docs/self-hosting.md
       # "MCP rate limits".
@@ -118,7 +120,7 @@ services:
       retries: 10
 
   evolution:
-    image: ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.5.1@sha256:27ac44d7b6a31d8df585ace63039555e27339fa847b80afde6b9f438045b6fe2
+    image: ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.6.6@sha256:194c3c5641aff57badd5b387142960e9658e72e270dfa259a65c9183ca3c3ebc
     profiles: [whatsapp]
     restart: unless-stopped
     depends_on:

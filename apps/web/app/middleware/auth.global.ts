@@ -87,6 +87,13 @@ export default defineNuxtRouteMiddleware(async (to) => {
   if (onboarding.value && (to.path === '/instances' || to.path === '/instances/new')) {
     return navigateTo('/welcome')
   }
+  // Backing out of Checkout mid-setup (picked Pro at signup, then left Stripe)
+  // carries on with setup on Free rather than stranding them on Billing; the
+  // trial is still one click away there. A successful checkout goes through
+  // Billing first, which confirms the trial and then continues (billing.vue).
+  if (onboarding.value && to.path === '/billing' && to.query.checkout === 'cancelled') {
+    return navigateTo('/welcome', { replace: true })
+  }
   // Picking a connector clears the flag, so a run in progress is let through by
   // `welcome:active` (this page load only). Anyone else — back after walking
   // away mid-way — gets the ordinary screen: the connection's own page, where

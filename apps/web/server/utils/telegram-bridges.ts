@@ -45,7 +45,7 @@ const MIN_ADMIN_KEY = 24
  * Evolution's (restated here because this file imports nothing): a trailing
  * slash, a path or the case of the host must not turn one bridge into another.
  */
-export function sameBridgeOrigin(a: string | undefined, b: string | undefined): boolean {
+function sameBridgeOrigin(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false
   try {
     return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase()
@@ -55,20 +55,10 @@ export function sameBridgeOrigin(a: string | undefined, b: string | undefined): 
   }
 }
 
-function isHttpUrl(value: string): boolean {
+function isUrlWith(value: string, protocols: readonly string[]): boolean {
   try {
     const url = new URL(value)
-    return (url.protocol === 'http:' || url.protocol === 'https:') && Boolean(url.hostname)
-  }
-  catch {
-    return false
-  }
-}
-
-function isPostgresUrl(value: string): boolean {
-  try {
-    const url = new URL(value)
-    return (url.protocol === 'postgres:' || url.protocol === 'postgresql:') && Boolean(url.hostname)
+    return protocols.includes(url.protocol) && Boolean(url.hostname)
   }
   catch {
     return false
@@ -139,9 +129,9 @@ export function parseTelegramBridges(
     if (typeof name !== 'string' || !NAME.test(name)) fail(`${at}: "name" must be 1–20 of a-z, 0-9, -`)
     if (name === PRIMARY_TELEGRAM_BRIDGE) fail(`${at}: "name" may not be "${PRIMARY_TELEGRAM_BRIDGE}" (that is NUXT_TELEGRAM_URL)`)
     const label = `bridge "${name as string}"`
-    if (typeof url !== 'string' || !isHttpUrl(url)) fail(`${label}: "url" must be an http(s) URL`)
+    if (typeof url !== 'string' || !isUrlWith(url, ['http:', 'https:'])) fail(`${label}: "url" must be an http(s) URL`)
     if (typeof adminKey !== 'string' || adminKey.length < MIN_ADMIN_KEY) fail(`${label}: "adminKey" must be at least ${MIN_ADMIN_KEY} characters`)
-    if (typeof databaseUrl !== 'string' || !isPostgresUrl(databaseUrl)) fail(`${label}: "databaseUrl" must be a postgres:// URL`)
+    if (typeof databaseUrl !== 'string' || !isUrlWith(databaseUrl, ['postgres:', 'postgresql:'])) fail(`${label}: "databaseUrl" must be a postgres:// URL`)
     if (newSessions !== undefined && typeof newSessions !== 'boolean') fail(`${label}: "newSessions" must be true or false`)
 
     return {
@@ -174,6 +164,23 @@ export function parseTelegramBridges(
   if (takingNew.length === 0) all[0]!.newSessions = true
 
   return all
+}
+
+/**
+ * The shared reader pool's key for this bridge's database: the primary keeps
+ * `tg:default`, an extra bridge gets `tg:default:<name>`. One key per database
+ * matters — the pool cache treats a different URL under one key as a rotated
+ * secret and would rebuild the pool on every alternating read.
+ */
+export function telegramBridgePoolKey(bridge: DeploymentTelegramBridge): string {
+  return bridge.name === PRIMARY_TELEGRAM_BRIDGE ? 'tg:default' : `tg:default:${bridge.name}`
+}
+
+/** The setting that holds this bridge's reader URL, for error messages. */
+export function telegramBridgeDatabaseSetting(bridge: DeploymentTelegramBridge | undefined): string {
+  return !bridge || bridge.name === PRIMARY_TELEGRAM_BRIDGE
+    ? 'NUXT_TELEGRAM_DATABASE_URL'
+    : `"databaseUrl" of bridge "${bridge.name}" in NUXT_TELEGRAM_EXTRA_BRIDGES`
 }
 
 /** The bridge a connection's `base_url` names, or undefined (bring-your-own). */

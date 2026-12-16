@@ -14,6 +14,8 @@ export default defineKindTool({
   // file cannot silently detach it from the token scopes that reference it.
   name: 'get-connection-status',
   kind: 'whatsapp',
+  category: 'status',
+  summary: 'Checks the account is connected and still receiving.',
   title: 'Check WhatsApp connection',
   description:
     'Report whether the connected WhatsApp account is currently online, along with '
@@ -36,6 +38,9 @@ export default defineKindTool({
     + 'Evolution service is restarted, so do not retry a send. '
     + 'With `operatorAlerted: true` as well (beside either), the team running this service has '
     + 'already been alerted and will restart it, so the user has nothing to do. '
+    + '`logoutReason` is set when WhatsApp itself ended the linked session (removed from Linked '
+    + 'devices, signed out of every device, banned): tell the user its `message` and `advice` — '
+    + 'reconnecting cannot help, the account has to be linked again once WhatsApp works on the phone. '
     + '`recentHistoryOnly: true` means the history imported when the account was '
     + 'linked is partial — recent messages only — so older conversations may be '
     + 'missing from reads and searches.',

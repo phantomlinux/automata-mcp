@@ -1,5 +1,5 @@
 import type { AppUser } from '~~/server/utils/app-db'
-import type { Promo } from '~~/server/utils/promo'
+import type { Promo } from '#shared/promo'
 
 /**
  * Current session, or `{ user: null }`. Deliberately not a 401: the client

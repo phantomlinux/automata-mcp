@@ -26,6 +26,7 @@ const contactUrl = computed(() => {
 
 <template>
   <div class="flex min-h-screen flex-col bg-background text-foreground">
+    <StatusNote />
     <PromoBanner />
 
     <header v-if="user" class="border-b">
@@ -107,12 +108,12 @@ const contactUrl = computed(() => {
     </header>
 
     <!-- A lapsed organization still holding more than Free allows. Everyone
-         sees it, since everyone's connectors but one have stopped; only an
+         sees it, since some of everyone's connectors have stopped; only an
          admin is pointed at the fix. -->
     <div v-if="user && overLimit" class="border-b border-amber-500/40 bg-amber-500/5">
       <p class="mx-auto max-w-5xl px-6 py-2 text-sm">
-        This organization is over the Free plan's limits, so only one connector
-        token is working.
+        This organization is over the Free plan's limits, so some connector
+        tokens have stopped working.
         <NuxtLink v-if="isAdmin" to="/billing" class="underline underline-offset-4">
           Upgrade to Pro
         </NuxtLink>

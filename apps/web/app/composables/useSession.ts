@@ -1,3 +1,5 @@
+import type { Promo, PromoDiscount } from '#shared/promo'
+
 export interface SessionUser {
   id: string
   email: string
@@ -6,13 +8,13 @@ export interface SessionUser {
 
 export type OrgRole = 'admin' | 'member'
 
-/** server/utils/promo.ts `Promo`, as `/api/auth/me` sends it. */
-export interface SessionPromo {
-  holiday: string
-  /** Last day shown, `YYYY-MM-DD`, US Eastern. */
-  endsOn: string
-  code: string
-  details: string
+/** The promotion, as `/api/auth/me` and the signup policy send it. */
+export interface SessionPromo extends Promo {
+  /**
+   * Signup policy only, and only when the code is live in Stripe
+   * (server/utils/promo.ts `promoDiscount`).
+   */
+  discount?: PromoDiscount
 }
 
 export interface SessionMembership {

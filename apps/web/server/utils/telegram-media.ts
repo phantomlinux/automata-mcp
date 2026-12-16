@@ -83,13 +83,7 @@ export async function openTelegramMedia(
     }
     // An older bridge has no media route: its router's 404 carries no `code`,
     // where every 404 the bridge means does. Say so, rather than "Not found".
-    if (isBridgeRouteMissing(error)) {
-      console.error('[telegram] download-telegram-media: the Telegram bridge has no media route; it needs updating')
-      throw createError({
-        statusCode: 503,
-        message: 'This connection\'s Telegram bridge is too old to download media; it needs updating.',
-      })
-    }
+    refuseIfBridgeTooOld(error, 'download media', false)
     relayBridgeError(error, 'download the file')
   }
 

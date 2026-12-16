@@ -21,16 +21,42 @@ Self-hosted deployments never run the cloud service.
 
 ## The plans
 
-| | Free | Pro |
-|---|---|---|
-| Price | $0 | 7-day trial, then $19/month |
-| Connections | 1 | unlimited |
-| Connector tokens | 1 | unlimited |
-| Users | 1 | 5 included, $10/user/month after |
-| Requests | unlimited, subject to [rate limits](#rate-limits) | the same |
-| Telemetry | always on, stored 30 days | optional, off by default |
-| WhatsApp history at pairing | recent only | recent, or full if chosen |
-| Telegram history at linking | last 90 days, up to 20,000 messages per chat | the deployment's setting (365 days by default), 20,000 messages per chat to start, more per chat on request |
+| | Free | Free (original) | Pro |
+|---|---|---|---|
+| Who | organizations created since December 2026 | every organization created before it | subscribers |
+| Price | $0 | $0 | 7-day trial, then $19/month |
+| Connections | 5 | 1 | unlimited |
+| Connector tokens | 5 | 1 | unlimited |
+| Users | 1 | 1 | 5 included, $10/user/month after |
+| Tool calls | 10,000 a week | unlimited, subject to [rate limits](#rate-limits) | unlimited, subject to rate limits |
+| Requests | subject to [rate limits](#rate-limits) | the same | the same |
+| Telemetry | always on, stored 30 days | the same | optional, off by default |
+| WhatsApp history at pairing | recent only | recent only | recent, or full if chosen |
+| Telegram history at linking | last 90 days, up to 20,000 messages per chat | the same | the deployment's setting (365 days by default), 20,000 messages per chat to start, more per chat on request |
+
+**Two versions of Free.** Which one an organization is on is
+`app.organizations.free_tier`, written once at signup from
+`app.entitlement_defaults` (the cloud service writes `CURRENT_FREE_TIER` there,
+`apps/cloud/src/plans.ts`) and never changed by a plan move: an organization
+that upgrades and later lapses returns to the Free it was born on. Every
+organization that existed before migration `0034_free_tier_v2` is version 1
+and keeps the original numbers. There is no switch between versions in the
+app; moving one organization by hand is
+`UPDATE app.organizations SET free_tier = 2 WHERE id = '…'`, after which the
+next sync or cloud boot writes its limits.
+
+**Weekly tool calls (Free, version 2).** `max_tool_calls_per_week` on the
+organization; NULL is unlimited (Pro, original Free, every self-hosted
+organization). Counted per organization per calendar week, Monday 00:00 UTC,
+in `app.mcp_weekly_usage` — the app database, not Redis, since a limit that
+must hold for a week cannot fall back to per-replica counts. Only `tools/call`
+messages count (each one in a batch), when admitted, whatever the tool answers;
+`initialize` and `tools/list` are free. A request that would pass the limit
+takes nothing and gets **429** with `Retry-After` until Monday and a JSON-RPC
+error saying so — never 401, so clients keep the token. Admins get one mail at
+80% of the week's limit and one when it is reached (needs SMTP; retried at
+most every 10 minutes when no admin could be mailed). The Billing page shows
+the week's count. Counters older than eight weeks are deleted daily.
 
 **WhatsApp history.** Every new WhatsApp connection imports the recent history
 by default: what WhatsApp hands any linked browser, rather than everything the
@@ -65,7 +91,8 @@ never capped. A bridge too old to store the cap makes linking on Free answer
 
 ### Rate limits
 
-No plan has a monthly request quota, but no plan is unmetered either. Every
+Apart from Free's weekly tool calls (above), no plan has a request quota,
+but no plan is unmetered either. Every
 `/mcp` request counts against per-minute budgets that are the same on Free and
 Pro, so one runaway agent loop cannot slow the shared databases and mail
 servers for every other customer:
@@ -128,8 +155,10 @@ Free allows:
 
 - It cannot add connections, tokens or members. The server answers 402
   `plan_limit`, and the UI offers admins the Billing page.
-- Exactly one connector token keeps working: the oldest live token on the
-  oldest connection.
+- The organization's Free version decides how many tokens keep working: the
+  oldest live tokens on its oldest connections, up to its token and
+  connection limits (one for original Free, five for current Free). On
+  current Free the weekly tool-call limit applies again too.
 - Every other token answers **403**, never 401, so the MCP client keeps it.
   Resubscribing brings every token back with nothing to reconfigure.
 - Everyone in the organization sees a banner about it.
@@ -407,7 +436,7 @@ The install's server posts `{ email, version }` to the cloud service's public
    `BREVO_API_KEY` turns the sync on. Without it there is no sync, and any list ids set are ignored (the startup log names them), so a Railway PR environment that lost the sealed key still starts. With the key set, both list ids are required and must differ. A missing, non-numeric or repeated list id stops the service from starting.
 4. Redeploy. `GET /health` reports `crm`:
    - `unconfigured`: `BREVO_API_KEY` is not set.
-   - `waiting`: the start-up checks have not passed yet. Until the web app's migration `0022_recent_history_only` has run the sync does not start at all (`app` reads `waiting` too). After that the log says why: a list doesn't exist, the key is wrong, or an attribute exists with the wrong type. The service checks again every five minutes; billing is unaffected.
+   - `waiting`: the start-up checks have not passed yet. Until the web app's migration `0034_free_tier_v2` has run the sync does not start at all (`app` reads `waiting` too). After that the log says why: a list doesn't exist, the key is wrong, or an attribute exists with the wrong type. The service checks again every five minutes; billing is unaffected.
    - `ready`: the sync is running.
 
    The first time the sync runs, it starts from the **oldest** retained event, so every signup since the event log existed becomes a contact.
@@ -501,10 +530,23 @@ NUXT_PROMO=Thanksgiving,2026-12-01,THANKSGIVING2026,50% off Pro for 6 months
 Holiday, last day (inclusive, US Eastern), code, details — the details may
 contain commas. Organizations on Free get a banner at the top of every page
 (not on the first-run setup) reading "Thanksgiving offer: 50% off Pro for 6
-months with code THANKSGIVING2026", with an Upgrade link for admins. It
+months with code THANKSGIVING2026", with an Upgrade link for admins. Visitors
+see it on the signup page too, above the plan picker. It
 disappears after the end date by itself; clear the variable to stop it sooner.
-The banner only advertises the code: create the code in Stripe first, and give
-it its own expiry there if it should stop working too. A malformed value shows
+
+While it runs, Checkout applies the code for the customer, and the signup page
+shows Pro's discounted price ("~~$19~~ $9.50/month", "for your first 6 months,
+then $19"). Both read the code from Stripe through the cloud service: it must be
+an **active** promotion code with no customer restriction, on a percent- or
+dollar-off coupon that isn't limited to some products. Otherwise the banner
+still shows, the signup page shows the plain price, Checkout shows the code
+field as usual, and the web log says why (`[promo] … is not an active Stripe
+promotion code`; cloud log `[billing] promotion code …`). A code Checkout
+refuses for this customer (first-purchase or minimum-amount restriction) falls
+back to the code field too. Lookups are cached 5 minutes, so a code created
+after the variable is set shows up within that. Create the code in Stripe
+first, and give it its own expiry there if it should stop working when the
+banner ends — ending the banner stops only the automatic applying. A malformed value shows
 no banner and logs `[promo]` at the first page load.
 
 ### 6. Deploy the cloud service
@@ -577,7 +619,7 @@ Railway injects `PORT=8080` into every service, and the cloud service follows it
 
 Before the cloud service existed, the web app talked to Stripe itself, configured with `NUXT_BILLING` and `NUXT_STRIPE_*`. To move over:
 
-1. Deploy the cloud service (step 6). It writes `app.entitlement_defaults` and re-derives every organization's limits as soon as the web app's migration `0022_recent_history_only` has run.
+1. Deploy the cloud service (step 6). It writes `app.entitlement_defaults` and re-derives every organization's limits as soon as the web app's migration `0034_free_tier_v2` has run.
 2. On the web service, set `NUXT_CLOUD_URL` and `NUXT_CLOUD_ADMIN_KEY`, and remove `NUXT_BILLING` and the four `NUXT_STRIPE_*` variables.
 3. In Stripe, change the webhook destination's URL from `https://<web app>/api/webhook/stripe` to `https://<cloud service>/webhooks/stripe`. The signing secret stays the same.
 

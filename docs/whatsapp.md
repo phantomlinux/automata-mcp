@@ -2,7 +2,7 @@
 
 ## Which Evolution
 
-The deployment's own Evolution server runs **`evolution-api-reforged` 3.5.1**,
+The deployment's own Evolution server runs **`evolution-api-reforged` 3.6.6**,
 our fork of Evolution API
 ([repo](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged),
 formerly `ju-li/evolution-api-v2`). Every file that names it pins its digest:
@@ -13,7 +13,8 @@ Where this page says "2.3.7", the fork behaves the same unless listed here.
 
 What the fork changes, and why we run it:
 
-- **Baileys 7.1.0 instead of 7.0.0-rc.9** (rc14 until 3.5.0). On rc.9, one
+- **Baileys 7.2.3 instead of 7.0.0-rc.9** (rc14 until 3.5.0, 7.1.0 in 3.5.x,
+  7.2.0 in 3.6.0–3.6.3). On rc.9, one
   offline message Baileys can't decode (a reply from a `…@bot` account, for
   example) stops the account's offline queue for the life of the connection.
   The account then reads `open` but receives nothing until Evolution restarts.
@@ -170,6 +171,60 @@ What the fork changes, and why we run it:
   table's unique index and lose its LID link; now the writes merge. With
   `DATABASE_SAVE_IS_ON_WHATSAPP` on, a LID chat's scope check therefore
   resolves to the phone JID more often (see "Chats addressed by LID").
+- **Baileys 7.2.0** (3.6.0, no database migration). Stored sessions keep
+  working, no QR scan. Brings upstream's fix for WhatsApp's
+  `companion_reg_refresh` notification, which retires the secret behind a QR
+  code on screen. Baileys 7.1 ignored it, which is the leading suspect for
+  scans the phone refuses ("Couldn't link device", "Check your connection")
+  with nothing in Evolution's log. Three differences the app sees:
+  - **A `<conflict>` other than `replaced`** (the device removed from the
+    phone, for one) **and stream error 516 now close with 401**, so Evolution
+    logs the instance out and cleans up its session instead of retrying it as
+    440 until `RECONNECT_CONFLICT_LIMIT`. The account needs a new QR scan, and
+    the outage is mailed like any logout from the phone. A stream error with
+    neither a code nor a conflict closes with 408 instead of 500; both are
+    retried, and the app treats them the same.
+  - **A refused pairing code no longer stops the QR code.** When WhatsApp
+    refuses a code (for example `rate-overlimit`), Evolution logs
+    `Pairing code request refused: …` and still sends the QR code, with no
+    pairing code. On 3.6.0 the pairing screen can only wait, and after 45 s
+    says no code came; 3.6.1 says why (below).
+  - **Receipts no longer set a timestamp in `messages.update`.** The app reads
+    only the receipt's status from `"MessageUpdate"`, so nothing changes.
+- **Refusals say what they are** (3.6.1–3.6.3, no database migration):
+  - **Pairing code** (3.6.1). `GET /instance/connect` carries
+    `pairingCodeError: { reason }` beside `pairingCode: null` when WhatsApp
+    refused the code. The pairing screen shows the reason at once and signs
+    the code socket out, so Evolution stops asking (see "Pairing with a
+    phone-number code").
+  - **Routes that need WhatsApp answer `400 The "<name>" instance is not
+    connected`** for an account with no socket (3.6.2): one stored `close`,
+    which Evolution loads at boot without connecting. Sends report it as the
+    connection being down, as before, but it does not count as evidence of a
+    stuck socket.
+  - **Group lookups answer by status** (3.6.2, 3.6.3). A group the account
+    is not in answers `403`, an unknown group `404`; before, both were a
+    `404` whose second line held WhatsApp's error. Anything else is a `500`
+    whose `reason` (3.6.3) says `rate-overlimit`, `connection-closed`,
+    `timed-out` or `unknown`. The app reads both formats, so a stock 2.3.7
+    server keeps working. On 3.6.2 alone the `500` names no reason: a
+    rate limit or dead socket there reads as an ordinary failed lookup.
+- **Baileys 7.2.3 and safer inserts** (3.6.4–3.6.6, no database migration).
+  Stored sessions keep working, no QR scan.
+  - **Security fix** (3.6.6,
+    [GHSA-gr39-hf76-ppfv](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-gr39-hf76-ppfv)).
+    Anyone could send a crafted call that made Evolution resolve a LID to the
+    sender's phone number. Update any Evolution server on an older version.
+  - **A dead connection closes itself** (3.6.6). A keep-alive ping that can't
+    be sent or gets no answer closes the socket with 408, and Evolution
+    reconnects. Before, the account could stay `open` with nothing arriving.
+  - **Chat names over 100 characters and NUL characters no longer fail an
+    insert** (3.6.5). One long name used to lose a batch of a few hundred
+    chats, and a message holding a NUL was not stored. What was lost before
+    the update stays lost.
+  - **A message that is already stored no longer logs an `ERROR` in Postgres**
+    (3.6.6). Each one used to log the full insert statement and the message's
+    key.
 
 ### Moving from stock Evolution 2.3.7
 
@@ -337,7 +392,7 @@ GRANT CONNECT ON DATABASE evolution TO wamcp_search;
 GRANT USAGE ON SCHEMA public TO wamcp_search;
 GRANT SELECT ON "Message" TO wamcp_search;
 -- Connection status: the account's own row and per-account counts.
-GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "updatedAt")
+GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "disconnectionObject", "updatedAt")
   ON "Instance" TO wamcp_search;
 GRANT SELECT ("instanceId") ON "Chat", "Contact" TO wamcp_search;
 -- Group names, read from Evolution's own chat rows.
@@ -385,6 +440,14 @@ to be scanned. Stock 2.3.7 never needs it. Without the grant, the log says the
 column is unreadable and, on the fork, a dropped session reads as needing a QR
 scan rather than as **Connection lost**. A role granted before this column was
 read: run the `"Instance"` line again with it added.
+
+`"disconnectionObject"` is what Evolution stored about a close it does not
+retry (401, 402, 403, 406): WhatsApp's reason, and sometimes its own wording.
+The dashboard and `get-connection-status` use it to say why WhatsApp ended a
+session (removed from Linked devices, every device signed out, banned), and the
+app logs it once per close (`[instances] WhatsApp ended the session of …`).
+Read only while such an account is closed, once per close. Without the grant
+the log says the column is unreadable and the reason is simply not shown.
 
 ```bash
 NUXT_EVOLUTION_DATABASE_URL=postgres://wamcp_search:change-me@localhost:5432/evolution
@@ -684,6 +747,19 @@ Worth knowing before you go looking for a bug:
   alone, and a warning says so in the log. Chats and their last messages are
   read live; only group names lag.
 
+  Two things move a renamed group to the front of that queue, so its new name
+  shows within about 15 minutes instead of a week: **Refresh name** (the small
+  arrow beside a group in the dashboard's Chats list, open to anyone who can
+  see the connection), and Evolution's `groups.update` webhook, which it sends
+  when a group is renamed. Neither asks WhatsApp anything itself — the next
+  paced run does, at the same rate as always — and the webhook's payload is
+  only a hint: the name shown is the one WhatsApp gives that lookup. The
+  webhook needs an Evolution server that accepts `GROUPS_UPDATE` in a
+  per-instance webhook: stock 2.3.7 and `evolution-api-reforged` up to 3.6.6
+  list only `GROUP_UPDATE`, which never fires, and refuse the real name. The
+  app tries both and falls back to `CONNECTION_UPDATE` alone, so on those
+  servers renames wait for Refresh name or the weekly lookup.
+
   Groups the account has left keep a chat row, so they get looked up too, and
   WhatsApp refuses: such a group is marked gone, keeps its last name, and is
   not asked about again for 30 days. The log says so at info level — that is
@@ -712,7 +788,7 @@ Worth knowing before you go looking for a bug:
   GRANT CONNECT ON DATABASE evolution TO evo_reader;
   GRANT USAGE ON SCHEMA public TO evo_reader;
   GRANT SELECT ON "Message" TO evo_reader;
-  GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "updatedAt")
+  GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "disconnectionObject", "updatedAt")
     ON "Instance" TO evo_reader;
   GRANT SELECT ("instanceId") ON "Chat", "Contact" TO evo_reader;
   GRANT SELECT ("remoteJid", "name") ON "Chat" TO evo_reader;
@@ -736,9 +812,9 @@ ports](deploy-railway.md#pin-the-ports)).
 `fileSize`. These keys are additive: a message without a file carries none of
 them. `download-whatsapp-media` fetches the file by the chat's `jid` and the message `id`.
 
-- **Opt-in per token.** Not included in "All actions", so no existing token gains
-  it on an upgrade: tick it under *Opt-in actions* in the token's scope, in
-  either mode. Chat scope applies as for every read — the chat is checked, then
+- **Opt-in per token.** Not included in *Everything* or ticked by a preset, so
+  no existing token gains it on an upgrade: tick it in the *Files and media*
+  group of the token's actions. Chat scope applies as for every read — the chat is checked, then
   the message is looked up **inside** that chat.
 - **Never stored.** Each call downloads the file through Evolution's
   `/chat/getBase64FromMediaMessage` and hands it straight back; nothing is
@@ -802,6 +878,36 @@ them. `download-whatsapp-media` fetches the file by the chat's `jid` and the mes
   and old media WhatsApp no longer holds — Evolution asks the phone to re-upload
   expired media, which works only while the phone is online and still has it.
   In testing, most media more than a couple of weeks old had expired.
+
+## Sending files
+
+`send-whatsapp-media` sends 1–5 photos or documents to one chat, in the order
+given, with an optional caption (and `mentions`) under the first;
+`forward-whatsapp-message` relays a stored message, media included.
+`send-whatsapp-image` still works for tokens that name it, and is no longer
+offered for new ones.
+
+- **Three ways in, per file:** `fileUrl` (a public link), `fileBase64`, or
+  `uploadId` from `create-upload-link`. The upload link is for a file on the
+  user's own device: the user opens it in a browser and picks the file, or the
+  client POSTs the bytes. It lasts 15 minutes, takes one file, and the upload is
+  sent once (`app.send_uploads`, pruned every 10 minutes); the link is a
+  credential, redacted from logs like `/mcp/<token>`.
+- **The app fetches, never Evolution.** A `fileUrl` is downloaded by the app —
+  pinned to the address the host guard approved, every redirect re-checked —
+  and Evolution receives base64 only. Evolution's own URL fetch would reach
+  this deployment's private network.
+- **Type from the file's bytes**, never the name or `content-type`: JPEG and
+  PNG go as photos (≤ 5 MB); PDF, Word, Excel, PowerPoint and plain
+  text/CSV/Markdown as documents (≤ 16 MB); anything else is refused. 32 MB per
+  call. Every file is loaded and checked before the first is sent.
+- **Partial sends are reported, not retried.** Files go out ~1.5 s apart; if a
+  later one fails, the result lists what was sent (`partial`) so the model does
+  not resend it.
+- **Disclaimer.** A token's send disclaimer is added under the caption (alone
+  when there is none), to a forwarded text or caption, and to a poll's question.
+  Reactions carry none.
+- Each call is a **costly** one (the per-connection 30-a-minute budget).
 
 ## Chats addressed by LID (`…@lid`)
 
@@ -1028,6 +1134,34 @@ A server without a report logs `… reports no health …` instead.
 A server without the report (stock 2.3.7, the fork before 3.3.0, a rollback)
 always keeps the app's own signals, whatever the setting. So does a report the
 app cannot read. Evolution not answering at all is `unknown`, as before.
+
+## Pairing with a phone-number code
+
+Under the QR, **Having trouble connecting?** → **3. Link with phone number instead** pairs by code: the owner types
+the account's number with its country code, and the page shows an 8-character
+code to enter on the phone (WhatsApp → Linked devices → Link a device → Link
+with phone number instead). It helps when the phone refuses the QR scan
+("Check your connection and try again"), and when there is no second screen to
+scan from.
+
+How it works, and what to know about it:
+
+- **The number reaches Evolution only when it builds the pairing socket**
+  (`GET /instance/connect/<name>?number=<digits>` in `close`). If a QR is already
+  on screen, the app signs that socket out first, then connects with the number.
+  A connection that is linked but dropped is refused (Reconnect it instead), so
+  the switch never signs out a working account.
+- **The code changes at every QR rotation** (about once a minute): Evolution asks
+  WhatsApp for a new one each time, and the page shows the current one.
+- **Each code prompts the phone that owns the number.** So requests are capped
+  per connection (3 per 10 minutes) and per organization (10 per hour), and when
+  the page stops waiting (5 minutes) it signs the socket out so Evolution stops
+  asking for codes. Evolution's own QR limit ends it otherwise.
+- The number is passed through as digits. Formatting is dropped, but no country
+  code is guessed: a number typed without one is refused. The app does not store
+  it. Evolution logs it at `INFO` (`Phone number: …`) when it builds the socket.
+- Works on stock Evolution 2.3.7 and on the fork. Both read `number` from the
+  connect query.
 
 ## Connections never paired are removed after an hour
 

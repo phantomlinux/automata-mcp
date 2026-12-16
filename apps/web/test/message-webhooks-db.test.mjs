@@ -216,7 +216,7 @@ async function rowOf(id) {
 /**
  * Make the token's pending rows due now (instead of waiting out the debounce),
  * and age its notices' first claims past any minimum interval — as if the
- * wait had passed, so the claim's interval gate (0035) lets them through.
+ * wait had passed, so the claim's interval gate (0038) lets them through.
  */
 async function makeDue(token, id) {
   await sql`UPDATE app.message_webhook_events SET due_at = now() - interval '1 second'
@@ -743,7 +743,7 @@ dbTest('(26) a new token_hash on the same row keeps delivering (rotation itself:
   assertSignedHint(receiver.requests[0], s.signingSecret)
 })
 
-// ── what wakes, minimum interval, rotation (0035) ───────────────────────────
+// ── what wakes, minimum interval, rotation (0038) ───────────────────────────
 
 const GROUP = '120363000000000001@g.us'
 const OWN_PHONE = '5511900000099@s.whatsapp.net'

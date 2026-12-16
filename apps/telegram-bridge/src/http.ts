@@ -23,9 +23,17 @@ import type { CountsMode, SessionManager } from './sessions.ts'
 
 const MAX_BODY_BYTES = 16 * 1024
 
-/** The app's image cap (5 MiB, `MAX_SEND_IMAGE_BYTES`) as base64, plus the caption and JSON around it. */
+/** The app's photo cap (5 MiB, `MAX_SEND_PHOTO_BYTES`) as base64, plus the caption and JSON around it. */
 const MAX_PHOTO_IMAGE_BYTES = 5 * 1024 * 1024
 const MAX_PHOTO_BODY_BYTES = Math.ceil(MAX_PHOTO_IMAGE_BYTES / 3) * 4 + 64 * 1024
+
+/**
+ * The app's document cap (16 MiB, `MAX_SEND_FILE_BYTES` in send-file.ts —
+ * change both) as base64, plus the caption, name and JSON around it. Read only
+ * after the session key checked out, like every body.
+ */
+const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+const MAX_DOCUMENT_BODY_BYTES = Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4 + 64 * 1024
 
 type Access = 'public' | 'admin' | 'session'
 
@@ -74,26 +82,80 @@ const webhookBody = z.object({
     .default({}),
 })
 
+/** A chat as a Bot API marked id, written as digits: JS numbers round 64-bit ids. */
+const chatIdSchema = z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits')
+
 const backfillBody = z.object({
-  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  chatId: chatIdSchema,
+  // Also start a broadcast channel's history that backfill skipped: the owner's
+  // opt-in, after a warning, one channel per request.
+  channel: z.boolean().default(false),
 })
 
 const resolveBody = z.object({ query: z.string().trim().min(1).max(256) })
 
 const sendBody = z.object({
   // A marked chat id as a string: a JS number would round a 64-bit id into a different chat.
-  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  chatId: chatIdSchema,
   // Telegram's own limit for one text message.
   text: z.string().min(1).max(4096),
 })
 
+// Telegram's poll limits, re-checked here: the app validates too, but the
+// bridge is the last thing before Telegram and other callers may not.
+const sendPollBody = z.object({
+  chatId: chatIdSchema,
+  question: z.string().min(1).max(300),
+  options: z.array(z.string().min(1).max(100)).min(2).max(12),
+  type: z.enum(['quiz', 'regular']).default('regular'),
+  correctOptionIndex: z.number().int().min(0).max(11).optional(),
+  explanation: z.string().min(1).max(200).optional(),
+  isAnonymous: z.boolean().default(true),
+  allowsMultipleAnswers: z.boolean().default(false),
+}).superRefine((poll, ctx) => {
+  const refuse = (message: string) => ctx.addIssue({ code: 'custom', message })
+  if (poll.type === 'quiz') {
+    if (poll.correctOptionIndex === undefined) refuse('correctOptionIndex: required for a quiz poll')
+    else if (poll.correctOptionIndex >= poll.options.length) refuse('correctOptionIndex: not an index into options')
+    if (poll.allowsMultipleAnswers) refuse('allowsMultipleAnswers: a quiz poll takes one answer')
+    if (poll.explanation !== undefined && poll.explanation.split('\n').length > 3) {
+      refuse('explanation: at most 2 line feeds')
+    }
+  }
+  else {
+    if (poll.correctOptionIndex !== undefined) refuse('correctOptionIndex: only for quiz polls')
+    if (poll.explanation !== undefined) refuse('explanation: only for quiz polls')
+  }
+})
+
 const sendPhotoBody = z.object({
-  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  chatId: chatIdSchema,
   // Telegram's caption limit for an ordinary account; empty = no caption.
   caption: z.string().max(1024).default(''),
   // Only what the app sends after checking the bytes: both go as a photo.
   mimeType: z.enum(['image/jpeg', 'image/png']),
   image: z.string().min(1).max(Math.ceil(MAX_PHOTO_IMAGE_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/, 'base64'),
+})
+
+const sendDocumentBody = z.object({
+  chatId: chatIdSchema,
+  caption: z.string().max(1024).default(''),
+  // Cleaned by the app (send-file.ts `sendFileName`); checked again here
+  // because it becomes the name recipients see: no path, no control chars.
+  fileName: z.string().min(3).max(120).regex(/^[^\\/\u0000-\u001f\u007f]+\.[a-z0-9]{2,5}$/, 'a file name with an extension'),
+  // Only the document types the app's sniffer admits. Not passed to teleproto
+  // (which takes the type from the name); refusing others keeps the route to
+  // what the app checked.
+  mimeType: z.enum([
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/plain',
+    'text/csv',
+    'text/markdown',
+  ]),
+  file: z.string().min(1).max(Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/, 'base64'),
 })
 
 /**
@@ -104,7 +166,7 @@ const sendPhotoBody = z.object({
 const MEDIA_MAX_BYTES = 50 * 1024 * 1024
 
 const mediaQuery = z.object({
-  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  chatId: chatIdSchema,
   messageId: z.coerce.number().int().positive().max(2 ** 31 - 1),
   maxBytes: z.coerce.number().int().positive().max(MEDIA_MAX_BYTES).default(MEDIA_MAX_BYTES),
 })
@@ -184,7 +246,7 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
       // Asks for more of one chat's older history. Stored and paced by backfill;
       // no Telegram request here, but nothing would fetch it without credentials.
       label: 'POST /sessions/:id/backfill', method: 'POST', pattern: /^\/sessions\/([^/]+)\/backfill$/, access: 'session', needsTelegram: true,
-      handle: async ({ id, body }) => ({ status: 202, body: await manager.extendBackfill(id, parse(backfillBody, body).chatId) }),
+      handle: async ({ id, body }) => ({ status: 202, body: await manager.extendBackfill(id, parse(backfillBody, body)) }),
     },
     {
       label: 'POST /sessions/:id/resolve', method: 'POST', pattern: /^\/sessions\/([^/]+)\/resolve$/, access: 'session', needsTelegram: true,
@@ -205,6 +267,23 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
         const bytes = Buffer.from(image, 'base64')
         if (bytes.length === 0 || bytes.length > MAX_PHOTO_IMAGE_BYTES) throw new HttpError(400, 'image: empty or too large')
         return { status: 200, body: await manager.sendPhoto(id, chatId, bytes, mimeType, caption) }
+      },
+    },
+    {
+      label: 'POST /sessions/:id/send-document', method: 'POST', pattern: /^\/sessions\/([^/]+)\/send-document$/, access: 'session', needsTelegram: true,
+      maxBody: MAX_DOCUMENT_BODY_BYTES,
+      handle: async ({ id, body }) => {
+        const { chatId, caption, fileName, file } = parse(sendDocumentBody, body)
+        const bytes = Buffer.from(file, 'base64')
+        if (bytes.length === 0 || bytes.length > MAX_DOCUMENT_BYTES) throw new HttpError(400, 'file: empty or too large')
+        return { status: 200, body: await manager.sendDocument(id, chatId, bytes, fileName, caption) }
+      },
+    },
+    {
+      label: 'POST /sessions/:id/send-poll', method: 'POST', pattern: /^\/sessions\/([^/]+)\/send-poll$/, access: 'session', needsTelegram: true,
+      handle: async ({ id, body }) => {
+        const { chatId, ...poll } = parse(sendPollBody, body)
+        return { status: 200, body: await manager.sendPoll(id, chatId, poll) }
       },
     },
     {

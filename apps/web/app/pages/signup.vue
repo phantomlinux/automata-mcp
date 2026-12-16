@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { CheckIcon } from '@lucide/vue'
+import { CheckIcon, ShieldCheckIcon } from '@lucide/vue'
 import { TELEGRAM_FULL_HISTORY_DAYS, TELEGRAM_HISTORY_MESSAGES_PER_CHAT, TELEGRAM_RECENT_HISTORY_DAYS } from '#shared/history'
+import { FREE_TOOL_CALLS_PER_WEEK, PRO_PRICE_USD } from '#shared/plan-copy'
 
 const { refresh } = useSession()
 const route = useRoute()
@@ -29,7 +30,7 @@ const busy = ref(false)
 
 // How this deployment lets people sign up without an invitation. Unknown (the
 // read failed) shows the form; the server decides either way.
-const { data: policy } = await useFetch<{ selfSignup: 'open' | 'code' | 'closed', verification?: boolean, billing?: boolean }>('/api/auth/signup-policy')
+const { data: policy } = await useSignupPolicy()
 const selfSignup = computed(() => policy.value?.selfSignup ?? 'open')
 
 // Plans exist only on the hosted offering. Everywhere else `billing` is false
@@ -42,31 +43,47 @@ const choosingPlan = computed(() => billing.value && !plan.value)
 
 const perChat = TELEGRAM_HISTORY_MESSAGES_PER_CHAT.toLocaleString('en-US')
 
+// The two cards are read side by side, row by row: feature n of Free and
+// feature n of Pro answer the same question, and the template lines them up
+// (CSS subgrid). Keep both lists the same length and in the same order.
 const plans: { id: PlanChoice, name: string, price: string, note: string, features: string[] }[] = [
   {
     id: 'free',
     name: 'Free',
     price: '$0',
     note: 'For trying it out on your own.',
-    features: ['1 connection', '1 connector token', 'Just you', 'Recent WhatsApp history', `Telegram history: last ${TELEGRAM_RECENT_HISTORY_DAYS} days, up to ${perChat} messages per chat`, 'Unlimited requests*', 'Telemetry, stored for 30 days'],
+    features: ['5 connections', '5 connector tokens', 'Just you', `${FREE_TOOL_CALLS_PER_WEEK.toLocaleString('en-US')} tool calls a week`, 'Recent WhatsApp history', `Telegram history: last ${TELEGRAM_RECENT_HISTORY_DAYS} days, up to ${perChat} messages per chat`, 'Telemetry, stored for 30 days'],
   },
   {
     id: 'pro',
     name: 'Pro',
-    price: '$19/month',
+    price: `${formatUsd(PRO_PRICE_USD)}/month`,
     note: '7-day free trial. Card required; cancel any time before it ends.',
     features: [
       'Unlimited connections',
       'Unlimited connector tokens',
       '5 users included, $10/user/month after',
+      'Unlimited requests*',
       'Full WhatsApp history',
       `Telegram history: last ${TELEGRAM_FULL_HISTORY_DAYS} days, ${perChat} messages per chat to start, load more any time`,
-      'Unlimited requests*',
       'Telemetry optional, off by default',
     ],
   },
 ]
 const chosen = computed(() => plans.find(p => p.id === plan.value))
+
+// The running promotion's price for Pro, when Stripe has the code live (the
+// signup policy carries `discount` only then). Checkout applies the same code,
+// so the price shown is the price charged — base price only; seats past the
+// included five are billed on top either way.
+const proOffer = computed(() => {
+  const promo = policy.value?.promo
+  const offer = promo?.discount && discountedPrice(PRO_PRICE_USD, promo.discount)
+  if (!offer) return undefined
+  const base = formatUsd(PRO_PRICE_USD)
+  const terms = offer.term ? `${offer.price}/month ${offer.term}, then ${base}.` : `${offer.price}/month.`
+  return { price: offer.price, line: `${promo.holiday} offer: ${terms} ${promo.code} is applied at checkout.` }
+})
 
 async function submit() {
   error.value = ''
@@ -109,30 +126,40 @@ async function submit() {
       You can start on Free and upgrade later.
     </p>
 
-    <div class="mt-8 grid gap-4 sm:grid-cols-2">
+    <!-- Each card is a subgrid of the parent's rows (heading, note, one row per
+         feature, button), so a row that wraps in one card makes room in the
+         other and every feature sits beside its counterpart. -->
+    <div class="mt-8 grid gap-x-4 gap-y-6 sm:grid-cols-2 sm:gap-y-0">
       <div
         v-for="option in plans"
         :key="option.id"
-        class="flex flex-col rounded-lg border p-6"
+        class="grid grid-rows-subgrid gap-y-2 rounded-lg border p-6"
         :class="option.id === 'pro' ? 'border-primary' : ''"
+        :style="{ gridRow: `span ${option.features.length + 3}` }"
       >
         <div class="flex items-baseline justify-between gap-2">
           <h2 class="font-heading text-lg font-semibold">
             {{ option.name }}
           </h2>
-          <span class="text-sm font-medium">{{ option.price }}</span>
+          <span v-if="option.id === 'pro' && proOffer" class="text-sm font-medium">
+            <s class="mr-1 font-normal text-muted-foreground">{{ formatUsd(PRO_PRICE_USD) }}</s>{{ proOffer.price }}/month
+          </span>
+          <span v-else class="text-sm font-medium">{{ option.price }}</span>
         </div>
-        <p class="mt-1 text-sm text-muted-foreground">
+        <p class="pb-2 text-sm text-muted-foreground">
           {{ option.note }}
+          <span v-if="option.id === 'pro' && proOffer" class="mt-1 block font-medium text-foreground">
+            {{ proOffer.line }}
+          </span>
         </p>
-        <ul class="mt-4 flex-1 space-y-2 text-sm">
+        <ul class="grid grid-rows-subgrid text-sm" :style="{ gridRow: `span ${option.features.length}` }">
           <li v-for="feature in option.features" :key="feature" class="flex items-start gap-2">
             <CheckIcon class="mt-0.5 size-4 shrink-0 text-muted-foreground" />
             {{ feature }}
           </li>
         </ul>
         <Button
-          class="mt-6 w-full"
+          class="mt-4 w-full self-end"
           :variant="option.id === 'pro' ? 'default' : 'outline'"
           @click="plan = option.id"
         >
@@ -144,13 +171,22 @@ async function submit() {
       * Subject to generous rate limits. Rate limits are to protect our servers from abuse.
     </p>
 
-    <div class="mt-4 rounded-lg border border-dashed p-6 text-sm">
-      <div class="flex items-baseline justify-between gap-2">
-        <h2 class="font-heading text-base font-semibold">
-          Self-hosted
-        </h2>
+    <div class="mt-4 rounded-lg border border-dashed bg-muted/40 p-6 text-sm">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-heading text-base font-semibold">
+            Self-hosted
+          </h2>
+          <Badge>
+            <ShieldCheckIcon />
+            Max privacy
+          </Badge>
+        </div>
         <span class="font-medium">Free, open source</span>
       </div>
+      <p class="mt-2 font-medium">
+        The hosted plans store your data on our servers. Own your data by self-hosting.
+      </p>
       <p class="mt-1 text-muted-foreground">
         Run Automata on your own infrastructure with no plan limits.
         Get the code on

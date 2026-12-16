@@ -1,5 +1,7 @@
 import { z } from 'zod'
 import type { TelegramHistory, TelegramMessage } from '~~/server/utils/telegram-db'
+// Explicit, not auto-imported: read at module top level (the TDZ rule).
+import { AFTER_DESCRIPTION } from '~~/server/utils/read-cursor'
 
 /**
  * Read tool. Refuses loudly when the chat is out of scope, like `read-messages`:
@@ -18,6 +20,8 @@ import type { TelegramHistory, TelegramMessage } from '~~/server/utils/telegram-
 export default defineKindTool({
   name: 'read-telegram-messages',
   kind: 'telegram',
+  category: 'read',
+  summary: 'Reads messages in one chat.',
   title: 'Read Telegram messages',
   description:
     'Read one page of synced messages from one Telegram chat, newest first. Takes the '
@@ -39,7 +43,10 @@ export default defineKindTool({
     + '`excludedAtLeast` both counts are lower bounds. Reactions are '
     + 'not kept, so a message carries no reaction data. A message you sent is '
     + 'marked `fromMe` and carries no `author`. To find a message by what it says, use '
-    + 'search-telegram-messages instead of paging.',
+    + 'search-telegram-messages instead of paging. To check for new messages later, keep the '
+    + '`cursor` of the first page and pass it back as `after`: that returns only messages newer '
+    + 'than it, oldest first, with a fresh `cursor`; while `hasMore` is true, call again with the '
+    + 'new `cursor`. A message edited after it was read is not returned again.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -54,13 +61,17 @@ export default defineKindTool({
     since: z.string().optional().describe('Only messages at or after this date, e.g. 2024-03-01 or 2024-03-01T12:00:00Z'),
     until: z.string().optional().describe('Only messages at or before this date. Pass back `window.until` from a previous page when paging a range.'),
     topicId: z.number().int().positive().optional().describe('In a forum supergroup, only messages in this topic'),
+    after: z.string().max(600).optional().describe(AFTER_DESCRIPTION),
     includeDeleted: z.boolean().default(false).describe('Include deleted messages as placeholders with no text. Off by default.'),
     includeService: z.boolean().default(false).describe('Include service messages: joins, leaves, pins, title and photo changes. Off by default.'),
   },
-  handler: async ({ chatId, limit, page, since, until, topicId, includeDeleted, includeService }) => {
+  handler: async ({ chatId, limit, page, since, until, after, topicId, includeDeleted, includeService }) => {
     const { instance, scope } = useMcpAuth()
 
     assertChatAllowed(scope, chatId)
+
+    const cursorIn = cursorFromRequest(after, 'telegram', chatId, { page, since, until })
+    if (cursorIn && 'refused' in cursorIn) throw createError({ statusCode: 400, message: cursorIn.refused })
 
     const chat = await telegramChat(instance, chatId)
     if (!chat) {
@@ -77,9 +88,35 @@ export default defineKindTool({
       until: parseDateBound(until, 'until')?.toISOString() ?? (since ? new Date().toISOString() : undefined),
     }
 
-    const { messages, hasMore, total, totalAtLeast, excluded } = await listTelegramMessagesPage(instance, {
-      chatId, limit, page, ...range, topicId, includeDeleted, includeService,
+    const { messages, hasMore, newest, total, totalAtLeast, excluded } = await listTelegramMessagesPage(instance, {
+      chatId,
+      limit,
+      page,
+      ...range,
+      topicId,
+      includeDeleted,
+      includeService,
+      after: cursorIn,
     })
+
+    if (cursorIn) {
+      return {
+        chatId,
+        after,
+        count: messages.length,
+        // Oldest first here: more newer messages wait behind this page.
+        hasMore,
+        cursor: cursorAfter(cursorIn, newest),
+        ...(chat.migratedTo && { migratedTo: chat.migratedTo }),
+        note: afterNote(hasMore, messages.length),
+        messages,
+      }
+    }
+
+    // A cursor for later polls, from a read that started at the newest message.
+    const cursor = page === 1 && !range.until
+      ? firstPageCursor('telegram', chatId, newest)
+      : undefined
 
     const covered = coveredSpan(messages)
     const notes = [
@@ -107,6 +144,7 @@ export default defineKindTool({
         ...(totalAtLeast ? { totalAtLeast } : { totalPages: Math.max(1, Math.ceil(total / limit)) }),
       }),
       ...(hasMore && { nextPage: page + 1 }),
+      ...(cursor && { cursor }),
       ...((range.since || range.until) && { window: range }),
       ...(covered && { covered }),
       ...(excluded && excluded.deleted > 0 && { deletedExcluded: excluded.deleted }),
@@ -131,7 +169,7 @@ function incompleteNote(page: number, bounded: boolean): string {
 const STOPPED_BECAUSE: Record<NonNullable<TelegramHistory['stoppedBecause']>, string> = {
   days: 'they are older than the period this connection syncs',
   count: 'this chat has more messages than this connection syncs per chat (whoever manages the connection can load more from its Chats list in the web app)',
-  skipped: 'the history of broadcast channels is not synced — only what arrived after the account was linked',
+  skipped: 'broadcast channels\' older posts are not imported by default — only what arrived after the account was linked (whoever manages the connection can import this channel\'s history from its Chats list in the web app)',
   inaccessible: 'Telegram did not let this account read the chat\'s history',
 }
 

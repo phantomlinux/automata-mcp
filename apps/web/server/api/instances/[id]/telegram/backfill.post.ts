@@ -3,6 +3,9 @@ import { z } from 'zod'
 const body = z.object({
   // A marked chat id as a string: a JS number would round a 64-bit id into a different chat.
   chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  // A broadcast channel whose history is skipped by default: the owner opting
+  // in to this one channel, after the warning the chats table shows each time.
+  channel: z.boolean().default(false),
 })
 
 /**
@@ -15,17 +18,22 @@ const body = z.object({
  * `plan_limit` where the plan syncs recent history only (`historyLimited`), so a
  * bring-your-own bridge and every self-hosted connection may always ask.
  *
+ * With `channel`, also starts the history of one broadcast channel, which the
+ * bridge skips by default (`TELEGRAM_BACKFILL_BROADCAST`): fetching many
+ * channels' history is the pattern Telegram restricts accounts for, so the owner
+ * picks channels one at a time. Same plan rule as loading more.
+ *
  * Answers once the bridge has stored it; the messages arrive at backfill's own
  * pace, newest chat first among whatever else is still being fetched.
  */
 export default defineEventHandler(async (event) => {
   const { instance } = await requireManagedInstanceOfKind(event, getRouterParam(event, 'id'), 'telegram')
-  const { chatId } = await parseBody(event, body)
+  const { chatId, channel } = await parseBody(event, body)
   if (await historyLimited(instance)) throw moreHistoryLimitError()
 
   const bridge = telegramBridgeForInstance(instance)
   try {
-    return await bridge.backfill(chatId)
+    return await bridge.backfill(chatId, channel)
   }
   catch (error) {
     // Would otherwise pass through as "Not found." — read as the chat missing.

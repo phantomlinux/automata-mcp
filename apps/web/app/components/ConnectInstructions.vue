@@ -1,6 +1,14 @@
 <script setup lang="ts">
+import { PlugIcon } from '@lucide/vue'
 import { useLocalStorage } from '@vueuse/core'
 import { assertNever } from '#shared/connection'
+import claudeIcon from '~/assets/agent-icons/claude.svg?raw'
+import claudeCodeIcon from '~/assets/agent-icons/claude-code.svg?raw'
+import cursorIcon from '~/assets/agent-icons/cursor.svg?raw'
+import grokIcon from '~/assets/agent-icons/grok.svg?raw'
+import grokBotIcon from '~/assets/agent-icons/grok-bot.svg?raw'
+import museIcon from '~/assets/agent-icons/muse.svg?raw'
+import openaiIcon from '~/assets/agent-icons/openai.svg?raw'
 
 const props = defineProps<{
   kind: InstanceKind
@@ -14,25 +22,41 @@ const props = defineProps<{
 }>()
 
 /**
- * The assistants we write steps for. Order = tab order; the first is the default.
- * Steps follow the getautomata.app/blog guides for each one.
+ * The assistants we write steps for. Order = pill order (by how often each is
+ * used); the first is the default. Steps follow the getautomata.app/blog guides.
  */
-const AGENTS = ['claude', 'grok', 'muse', 'chatgpt', 'other'] as const
+const AGENTS = ['claude', 'grok', 'muse', 'dots', 'claudeCode', 'grokBuild', 'other'] as const
 type Agent = typeof AGENTS[number]
 
 const AGENT_LABELS: Record<Agent, string> = {
   claude: 'Claude',
   grok: 'Grok Bot',
   muse: 'Meta Muse',
-  chatgpt: 'ChatGPT',
+  dots: 'OpenAI Dots',
+  claudeCode: 'Claude Code',
+  grokBuild: 'Grok Build / Cursor',
   other: 'Other',
 }
+
+/** Each pill's marks (assets/agent-icons); `other` gets a plug from the icon set. */
+const AGENT_ICONS: Record<Agent, readonly string[]> = {
+  claude: [claudeIcon],
+  grok: [grokBotIcon],
+  muse: [museIcon],
+  dots: [openaiIcon],
+  claudeCode: [claudeCodeIcon],
+  grokBuild: [grokIcon, cursorIcon],
+  other: [],
+}
+
+/** Assistants that connect from their own servers, so a local app URL is out of their reach. */
+const CONNECTS_REMOTELY: ReadonlySet<Agent> = new Set(['claude', 'grok', 'muse', 'dots'])
 
 /**
  * The last tab picked, so the next token opens on the same assistant. Browser
  * storage only: a convenience, nothing depends on it. useLocalStorage swallows
  * a storage that throws (private window, blocked site data) and keeps the
- * default; an unknown stored value (renamed tab) also falls back to Claude.
+ * default; an unknown stored value (a renamed or removed pill) also falls back to Claude.
  */
 const stored = useLocalStorage<string>('automata:connect-agent', 'claude')
 const agent = computed<Agent>({
@@ -57,6 +81,17 @@ const headerValue = computed(() => `Bearer ${tokenValue.value}`)
 // ends up in client config, history and logs.
 const cliCommand = computed(() =>
   `claude mcp add --transport http ${props.kind} ${bearerUrl.value} --header "Authorization: Bearer ${tokenValue.value}"`)
+
+/** Grok Build's CLI takes the same shape as Claude Code's (docs.grok.com/build/features/mcp-servers). */
+const grokCommand = computed(() =>
+  `grok mcp add --transport http ${props.kind} ${bearerUrl.value} --header "Authorization: Bearer ${tokenValue.value}"`)
+
+/** Cursor's mcp.json entry; Grok Build reads the same file. Header, not the token URL, for the same reason. */
+const cursorJson = computed(() => JSON.stringify({
+  mcpServers: {
+    [props.kind]: { url: bearerUrl.value, headers: { Authorization: `Bearer ${tokenValue.value}` } },
+  },
+}, null, 2))
 
 /**
  * What the connector is called in the assistant, and the read-only first prompt
@@ -97,7 +132,7 @@ const museMessage = computed(() => [
 ].join('\n'))
 
 /**
- * Claude.ai, ChatGPT, Grok Bot and Muse connect from their own servers, so an
+ * Claude.ai, ChatGPT (and its dots), Grok Bot and Muse connect from their own servers, so an
  * app URL on this machine or a private network is unreachable for them. Worth
  * saying, since the failure there is a vague "couldn't connect".
  */
@@ -116,19 +151,31 @@ const localOrigin = computed(() => {
 <template>
   <div class="min-w-0 space-y-4">
     <Tabs v-model="agent" class="min-w-0 gap-4">
-      <TabsList class="h-auto w-full flex-wrap">
-        <TabsTrigger v-for="key in AGENTS" :key="key" :value="key">
+      <TabsList class="h-auto w-full flex-wrap justify-start gap-2 bg-transparent p-0">
+        <TabsTrigger
+          v-for="key in AGENTS"
+          :key="key"
+          :value="key"
+          class="h-8 flex-none rounded-full border-border px-3 font-normal hover:bg-muted dark:text-foreground data-[state=active]:border-primary data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-none dark:data-[state=active]:border-primary dark:data-[state=active]:bg-primary dark:data-[state=active]:text-primary-foreground"
+        >
+          <span
+            v-for="(icon, i) in AGENT_ICONS[key]"
+            :key="i"
+            class="inline-flex"
+            v-html="icon"
+          />
+          <PlugIcon v-if="!AGENT_ICONS[key].length" />
           {{ AGENT_LABELS[key] }}
         </TabsTrigger>
       </TabsList>
 
       <p
-        v-if="localOrigin && agent !== 'other'"
+        v-if="localOrigin && CONNECTS_REMOTELY.has(agent)"
         class="rounded-md border bg-muted/40 p-3 text-xs text-muted-foreground"
       >
         {{ agent === 'claude' ? 'Claude.ai' : AGENT_LABELS[agent] }} connects from its own
         servers, so it cannot reach <code class="font-mono">{{ origin }}</code>. Use a public
-        HTTPS address for this app{{ agent === 'claude' ? ', or Claude Code below, which runs on your machine' : '' }}.
+        HTTPS address for this app{{ agent === 'claude' ? ', or Claude Code, which runs on your machine' : '' }}.
       </p>
 
       <TabsContent value="claude" class="min-w-0 space-y-4">
@@ -169,20 +216,6 @@ const localOrigin = computed(() => {
             </p>
             <CopyableSnippet :value="url" :copyable="known" aria-label="Copy connector URL with token" />
           </div>
-        </div>
-        <Separator />
-        <div class="min-w-0 space-y-2">
-          <h3 class="text-sm font-semibold">
-            Claude Code
-          </h3>
-          <p class="text-sm">
-            Run this in your project. Add <code class="font-mono">--scope user</code> to
-            make it available in every project instead.
-          </p>
-          <CopyableSnippet :value="cliCommand" :copyable="known" wrap aria-label="Copy command" />
-          <p class="text-xs text-muted-foreground">
-            Confirm it registered with <code class="font-mono">claude mcp list</code>.
-          </p>
         </div>
       </TabsContent>
 
@@ -230,7 +263,10 @@ const localOrigin = computed(() => {
         </p>
       </TabsContent>
 
-      <TabsContent value="chatgpt" class="min-w-0 space-y-3">
+      <TabsContent value="dots" class="min-w-0 space-y-3">
+        <p class="text-sm">
+          Dots use the plugins you add to ChatGPT, so you add it there once:
+        </p>
         <ol class="list-decimal space-y-3 pl-5 text-sm marker:text-muted-foreground">
           <li>
             On chatgpt.com (not the mobile app), open
@@ -253,8 +289,51 @@ const localOrigin = computed(() => {
           <li>In a new chat, type <code class="font-mono">@</code> and pick the plugin.</li>
         </ol>
         <p class="text-xs text-muted-foreground">
-          In a Business, Enterprise or Edu workspace an admin may have to allow custom MCP servers first.
+          The plugin works in ordinary ChatGPT chats too. In a Business, Enterprise or Edu
+          workspace an admin may have to allow custom MCP servers first.
         </p>
+      </TabsContent>
+
+      <TabsContent value="claudeCode" class="min-w-0 space-y-2">
+        <p class="text-sm">
+          Run this in your project. Add <code class="font-mono">--scope user</code> to
+          make it available in every project instead.
+        </p>
+        <CopyableSnippet :value="cliCommand" :copyable="known" wrap aria-label="Copy command" />
+        <p class="text-xs text-muted-foreground">
+          Confirm it registered with <code class="font-mono">claude mcp list</code>.
+        </p>
+      </TabsContent>
+
+      <TabsContent value="grokBuild" class="min-w-0 space-y-4">
+        <div class="min-w-0 space-y-2">
+          <h3 class="text-sm font-semibold">
+            Grok Build
+          </h3>
+          <p class="text-sm">
+            Run this. Add <code class="font-mono">--scope project</code> to save it in this
+            project's <code class="font-mono">.grok/config.toml</code> instead.
+          </p>
+          <CopyableSnippet :value="grokCommand" :copyable="known" wrap aria-label="Copy Grok Build command" />
+          <p class="text-xs text-muted-foreground">
+            Check it with <code class="font-mono">grok mcp doctor {{ kind }}</code>.
+          </p>
+        </div>
+        <Separator />
+        <div class="min-w-0 space-y-2">
+          <h3 class="text-sm font-semibold">
+            Cursor
+          </h3>
+          <p class="text-sm">
+            Add this to <code class="font-mono">~/.cursor/mcp.json</code>, or to
+            <code class="font-mono">.cursor/mcp.json</code> in one project. Merge it into
+            <code class="font-mono">mcpServers</code> if the file already has servers.
+          </p>
+          <CopyableSnippet :value="cursorJson" :copyable="known" wrap aria-label="Copy Cursor configuration" />
+          <p class="text-xs text-muted-foreground">
+            Grok Build reads this file too, so one entry serves both.
+          </p>
+        </div>
       </TabsContent>
 
       <TabsContent value="other" class="min-w-0 space-y-4">

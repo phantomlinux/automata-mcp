@@ -4,6 +4,7 @@ import type { AppInstance } from './app-db'
 import type { McpScope } from './mcp-scope'
 import type { ListTablesOptions, PgTable, PgTablePage, PgTableDescription } from './pg-catalog'
 import type { ExplainQueryOptions, ExplainQueryResult, ReadQueryOptions, ReadQueryResult, WriteStatementOptions, WriteStatementResult } from './pg-run'
+import type { HealthCheck, HealthCheckResult, TopQueriesResult, TopQuerySort } from './pg-health'
 
 /**
  * The one place that decides which SQL engine a connection speaks.
@@ -161,6 +162,39 @@ export async function explainSqlRead(
   switch (kind) {
     case 'postgres':
       return explainReadQuery(instance, scope, statement, options)
+    default:
+      return assertNever(kind, 'SQL kind')
+  }
+}
+
+/**
+ * Fixed catalog health checks (`analyze-db-health`). Server-owned SQL, cut to
+ * the token's table scope by each engine — a second engine writes its own.
+ */
+export async function sqlHealth(
+  instance: Pick<AppInstance, 'id' | 'kind' | 'dsn'>,
+  scope: McpScope,
+  checks: readonly HealthCheck[],
+): Promise<{ statsSince?: string, results: HealthCheckResult[] }> {
+  const kind = requireSqlKind(instance)
+  switch (kind) {
+    case 'postgres':
+      return pgHealth(instance, scope, checks)
+    default:
+      return assertNever(kind, 'SQL kind')
+  }
+}
+
+/** The costliest statements (`get-top-queries`); all-tables tokens only. */
+export async function sqlTopQueries(
+  instance: Pick<AppInstance, 'id' | 'kind' | 'dsn'>,
+  scope: McpScope,
+  options: { sortBy: TopQuerySort, limit: number, fullValues: boolean },
+): Promise<TopQueriesResult> {
+  const kind = requireSqlKind(instance)
+  switch (kind) {
+    case 'postgres':
+      return pgTopQueries(instance, scope, options)
     default:
       return assertNever(kind, 'SQL kind')
   }

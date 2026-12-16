@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { whatsappRecipientSchema } from '~~/server/utils/chat-jid'
+import { checkMentions, mentionsSchema } from '~~/server/utils/whatsapp-mentions'
 
 /**
  * Example WRITE tool.
@@ -27,6 +29,9 @@ import { z } from 'zod'
 export default defineKindTool({
   name: 'send-text-message',
   kind: 'whatsapp',
+  category: 'send',
+  summary: 'Sends a text message, with @mentions in groups.',
+  sends: true,
   title: 'Send WhatsApp message',
   description:
     'Send a plain-text WhatsApp message from the connected account. To reply in '
@@ -38,7 +43,10 @@ export default defineKindTool({
     + 'must be in the `open` state — check with get-connection-status first. '
     + 'Messages cannot be unsent once delivered. The account owner may have set a '
     + 'disclaimer line that is appended to every message automatically; when one was, '
-    + 'the response names it in `disclaimerAppended`. Do not add a sign-off of your own.',
+    + 'the response names it in `disclaimerAppended`. Do not add a sign-off of your own. '
+    + 'To tag group members so they get WhatsApp\'s mention alert, pass their jids from '
+    + 'get-whatsapp-group-info in `mentions` and write each one\'s `mention` text (e.g. "@79972425314508") '
+    + 'in `text`; a plain "@Name" tags nobody.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -46,45 +54,24 @@ export default defineKindTool({
     openWorldHint: true,
   },
   inputSchema: {
-    number: z.string().min(1).describe(
-      'Recipient: a chat\'s full jid exactly as list-chats or read-messages return it '
-      + '(e.g. 79972425314508@lid or 5511999999999@s.whatsapp.net), or, for someone with '
-      + 'no existing chat, a phone number in international format — country code '
-      + 'included, digits only, no "+", spaces or dashes, e.g. 5511999999999',
-    ),
+    number: whatsappRecipientSchema,
     text: z.string().min(1).describe('Message body'),
+    mentions: mentionsSchema,
   },
-  handler: async ({ number, text }) => {
+  handler: async ({ number, text, mentions }) => {
     const { instance, scope, sendDisclaimer } = useMcpAuth()
 
-    // First, so a stripped LID is refused as that rather than resolved as a
-    // phone number by the scope check. Refuses only digits known as a LID.
-    await assertNotBareLid(instance, number)
+    // Before any lookup: a mention the text can't show is the caller's to fix.
+    const checked = checkMentions(number, text, mentions)
+    if ('refused' in checked) throw createError({ statusCode: 400, message: checked.refused })
 
-    // Resolves the number through Evolution and compares exact JIDs. Fails
-    // closed — an unverifiable recipient is refused, not sent to. No-op when
-    // the token is not chat-scoped.
-    await assertNumberAllowed(instance, scope, number)
+    // LID guard, then scope, before anything leaves (send-common.ts).
+    await assertSendRecipient(instance, scope, number)
 
-    const evolution = useEvolutionClient()
-    let result: Record<string, unknown>
-    try {
-      result = await evolution<Record<string, unknown>>(`/message/sendText/${encodeURIComponent(instance.name)}`, {
-        method: 'POST',
-        body: { number, text: withSendDisclaimer(text, sendDisclaimer) },
-      })
-    }
-    catch (error) {
-      // Evolution's reason lives in the response body, which the raw FetchError
-      // drops — see relayEvolutionSendError.
-      relayEvolutionSendError(error, number, instance.id)
-    }
     // A 200 means Evolution queued the message, not that WhatsApp took it: on
     // a wedged account sends keep answering 200 and stay PENDING. So it clears
     // no dead-socket evidence; the ack, read back later, decides (#239).
-    watchSendAck(instance, result)
-    // A wake word in this reply must not wake a wake-mode webhook (message-webhooks.ts).
-    await noteOwnSend(instance, result)
-    return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
+    const result = await sendWhatsappText(number, withSendDisclaimer(text, sendDisclaimer), checked.mentioned)
+    return sendResult(result, sendDisclaimer)
   },
 })

@@ -39,6 +39,8 @@ const props = defineProps<{
   canReadMessages: boolean
   /** Telegram only: passed to the chats table. See `ChatsDialog`'s prop. */
   moreHistory?: 'load' | 'upgrade' | 'view'
+  /** Telegram only: passed to the chats table. See `ChatsDialog`'s prop. */
+  channelsSkipped?: boolean
 }>()
 
 /** Stands in for a profile picture, which only WhatsApp provides. */
@@ -150,6 +152,7 @@ const contactsOpen = ref(false)
     :kind="kind"
     :total="stats?.chats"
     :more-history="moreHistory"
+    :channels-skipped="channelsSkipped"
   />
 
   <MessagesDialog

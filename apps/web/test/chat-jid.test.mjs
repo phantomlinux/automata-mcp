@@ -5,12 +5,12 @@
 //   pnpm test:jid
 //
 // Node loads the .ts module directly (type stripping, Node >= 22.18); it
-// imports nothing, for this reason. The test builds the tools' schema from it.
+// imports only zod, for this reason. The test checks the tools' own schema.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { z } from 'zod'
-import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from '../server/utils/chat-jid.ts'
+import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH, chatJidSchema } from '../server/utils/chat-jid.ts'
 
 test('a full chat id is accepted', () => {
   for (const jid of [
@@ -41,7 +41,7 @@ test('a bare number or a half id is refused', () => {
 })
 
 test('the schema the tools build refuses a bare number with that message', () => {
-  const required = z.string().max(MAX_CHAT_JID_LENGTH).regex(CHAT_JID_PATTERN, CHAT_JID_MESSAGE)
+  const required = chatJidSchema
   const optional = required.optional()
   const bare = required.safeParse('5511999999999')
   assert.equal(bare.success, false)

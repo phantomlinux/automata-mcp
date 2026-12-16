@@ -269,6 +269,17 @@ export interface OrgLimits {
   max_tokens?: number
   max_members?: number
   /**
+   * Tool calls per calendar week (Monday 00:00 UTC), counted in
+   * `app.mcp_weekly_usage`. See weekly-tool-calls.ts.
+   */
+  max_tool_calls_per_week?: number
+  /**
+   * Which version of the hosted Free plan the organization was born on (1 =
+   * the original, kept for good). Only the cloud service reads it to decide
+   * the numbers above; nothing in this app branches on it.
+   */
+  free_tier?: number
+  /**
    * WhatsApp connections on the deployment's own Evolution server import only
    * the recent history WhatsApp sends any linked device, never the full one.
    * `false` (the column default) is no restriction. See `historyLimited`.

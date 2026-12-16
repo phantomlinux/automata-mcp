@@ -4,6 +4,10 @@
  * they are not kept longer than the activity view needs. See
  * server/utils/tool-calls.ts.
  *
+ * Also drops weekly tool-call counters older than eight weeks
+ * (weekly-tool-calls.ts) — counts only, kept no longer than the Billing page
+ * and support need.
+ *
  * Safe on several replicas: a second run finds nothing left to delete.
  */
 export default defineTask({
@@ -14,6 +18,8 @@ export default defineTask({
   async run() {
     const deleted = await pruneToolCalls()
     if (deleted) console.info(`[tool-calls] deleted ${deleted} call(s) past retention`)
-    return { result: { deleted } }
+    const weeks = await pruneWeeklyToolCalls()
+    if (weeks) console.info(`[weekly-tool-calls] deleted ${weeks} weekly counter(s) past retention`)
+    return { result: { deleted, weeks } }
   },
 })

@@ -907,7 +907,9 @@ export class SessionSync {
   }
 
   private async backfillPage(chat: BackfillChat): Promise<void> {
-    if (chat.type === 'channel' && !this.options.includeBroadcast) {
+    // A limit on a channel = its owner asked for this channel's history
+    // (`extendBackfill` with `channel`), one channel at a time.
+    if (chat.type === 'channel' && !this.options.includeBroadcast && chat.backfill_limit === null) {
       return await this.store.stopBackfill(chat.chat_id, 'skipped')
     }
     const limit = Math.max(chat.backfill_limit ?? 0, this.options.maxPerChat)

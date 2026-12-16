@@ -1,12 +1,25 @@
 <script setup lang="ts">
-import { CheckIcon, FolderIcon, MinusIcon, PlusIcon, SearchIcon, UsersIcon, XIcon } from '@lucide/vue'
+import { CheckIcon, FolderIcon, InfoIcon, MinusIcon, PlusIcon, SearchIcon, UsersIcon, XIcon } from '@lucide/vue'
 import { assertNever, connectionFamily } from '#shared/connection'
 
 /**
- * The scope editor, shared by the create and edit dialogs so the two cannot
- * drift into disagreeing about what a scope is.
+ * The scope editor, shared by the create and edit flows so the two cannot
+ * drift into disagreeing about what a scope is. One step of the setup flow at a
+ * time (`section`); `TokenSetupFlow` keeps it mounted across steps, so the
+ * fetches below run once and a chat added by number is not forgotten.
  */
-const props = defineProps<{ instanceId: string, kind: InstanceKind }>()
+type ScopeSection = 'actions' | 'reach' | 'sending' | 'review'
+
+const props = defineProps<{
+  instanceId: string
+  kind: InstanceKind
+  section: ScopeSection
+  /** Name, holder, expiry — shown first on the review step. */
+  basics?: { label: string, value: string }[]
+  /** Whether the scope can send (`allowsSending`), decided by the flow that shows the sending step. */
+  canSend: boolean
+}>()
+const emit = defineEmits<{ goto: [step: 'basics' | 'actions' | 'reach' | 'sending'] }>()
 const scope = defineModel<TokenScope>({ required: true })
 /**
  * The line appended to every message this token sends; `null` is off. Shown
@@ -14,8 +27,6 @@ const scope = defineModel<TokenScope>({ required: true })
  * (`disclaimerToSubmit`), so nothing hidden is stored.
  */
 const disclaimer = defineModel<string | null>('disclaimer', { default: null })
-
-const canSend = computed(() => allowsSending(scope.value, props.kind, toolData.value?.tools))
 
 function toggleDisclaimer(on: boolean) {
   disclaimer.value = on ? DEFAULT_SEND_DISCLAIMER : null
@@ -44,9 +55,9 @@ const chatAxis = computed(() => {
     case 'telegram':
     // A database never renders this section (it has the table axis instead).
     case 'postgres':
-      return { title: 'Chats', blurb: 'Which conversations this token can read and reply in.', all: 'All chats', some: 'Only selected chats', search: 'Search conversations', addable: true }
+      return { blurb: 'Which conversations this token can read and reply in.', all: 'All chats', some: 'Only selected chats', search: 'Search conversations', addable: true }
     case 'imap':
-      return { title: 'Folders', blurb: 'Which folders this token can list, search and read emails in. Saving drafts also needs the Drafts folder.', all: 'All folders', some: 'Only selected folders', search: 'Search folders', addable: false }
+      return { blurb: 'Which folders this token can list, search and read emails in. Saving drafts also needs the Drafts folder.', all: 'All folders', some: 'Only selected folders', search: 'Search folders', addable: false }
     default:
       return assertNever(props.kind, 'connection kind')
   }
@@ -57,10 +68,7 @@ const chatAxis = computed(() => {
 // which can spend eight seconds inside Evolution's group lookup, would keep the
 // Actions section (whose data is in-process and instant) off the screen with it.
 // The dialog mounts on click, so that stall reads as a click that did nothing.
-const { data: toolData, status: toolStatus } = useFetch<{ tools: McpToolInfo[] }>(
-  () => `/api/instances/${props.instanceId}/mcp-tools`,
-  { key: `mcp-tools-${props.instanceId}`, lazy: true },
-)
+const { data: toolData, status: toolStatus } = useToolCatalogue(props.instanceId)
 // Only the axis this kind actually has is fetched. `immediate: false` on the
 // other one matters: asking a WhatsApp connection for its tables answers 404,
 // and a 404 in the console on every open reads as a bug.
@@ -88,14 +96,59 @@ const manualError = ref('')
 const loading = (status: Ref<string>) => computed(() => status.value === 'idle' || status.value === 'pending')
 const toolsLoading = loading(toolStatus)
 
+const catalogue = computed(() => toolData.value?.tools ?? [])
+
+/** The Actions step's groups. */
+const toolGroups = computed(() => toolsByCategory(catalogue.value, scope.value))
+
+const presets = computed(() => presetsFor(catalogue.value))
+const preset = computed(() => presetOf(scope.value, catalogue.value))
+
+function presetCopy(choice: ToolPreset): { title: string, blurb: string } {
+  switch (choice) {
+    case 'read':
+      return { title: 'Read only', blurb: isDatabase.value ? 'Look at tables and run read-only queries. Nothing is changed.' : 'List, read and search. Nothing is sent or changed.' }
+    case 'readSend':
+      return { title: 'Read and send', blurb: 'Read, plus send messages and files as the account.' }
+    case 'all':
+      return { title: 'Everything', blurb: 'Every action, including ones added by later updates. Opt-in actions still need ticking.' }
+    case 'custom':
+      return { title: 'Custom', blurb: 'Pick actions one by one below.' }
+    default:
+      return assertNever(choice, 'tool preset')
+  }
+}
+
+function pickPreset(choice: ToolPreset) {
+  scope.value = applyPreset(scope.value, choice, catalogue.value)
+}
+
 /**
- * Ordinary actions follow the All / Only selected switch. Opt-in actions
- * (`optIn` on the server's `defineKindTool`, e.g. media downloads) are never
- * covered by "All actions", so they get their own checkboxes, shown in both
- * modes, and Check all / Uncheck all leave them alone.
+ * Tick or untick one action. Unticking an ordinary action under "All actions"
+ * turns the token into a custom one holding every other ordinary action, which
+ * is what the screen showed ticked a moment before.
  */
-const regularTools = computed(() => (toolData.value?.tools ?? []).filter(tool => !tool.optIn))
-const optInTools = computed(() => (toolData.value?.tools ?? []).filter(tool => tool.optIn))
+function setTools(tools: McpToolInfo[], on: boolean) {
+  let next = scope.value
+  // Ticking under "All actions" changes nothing for an ordinary action; unticking does.
+  if (next.all_tools && !on && tools.some(tool => !tool.optIn)) next = applyPreset(next, 'custom', catalogue.value)
+  const names = new Set(next.tool_names)
+  for (const tool of tools) {
+    if (next.all_tools && !tool.optIn) continue
+    if (on) names.add(tool.name)
+    else names.delete(tool.name)
+  }
+  scope.value = { ...next, tool_names: [...names] }
+}
+
+/** A group's own checkbox acts on its ordinary actions; opt-in ones are ticked one by one. */
+function groupState(tools: McpToolInfo[]): boolean | 'indeterminate' {
+  const ordinary = tools.filter(isOrdinaryTool)
+  const held = ordinary.filter(tool => grantsTool(scope.value, tool)).length
+  if (held === 0) return false
+  return held === ordinary.length ? true : 'indeterminate'
+}
+
 const chatsLoading = loading(chatStatus)
 const tablesLoading = loading(tableStatus)
 
@@ -171,8 +224,9 @@ function chatState(chat: ScopedChat): boolean | 'indeterminate' {
  * One function rather than one per axis: the set-dedupe is the only logic here,
  * and it was being maintained in three copies that differed solely in which key
  * they rebuilt. A chat row passes every JID it shows, so they tick together.
+ * Actions have their own (`setTools`): "All actions" changes what a tick means.
  */
-type ScopeList = 'tool_names' | 'chat_jids' | 'table_names'
+type ScopeList = 'chat_jids' | 'table_names'
 
 function toggle(key: ScopeList, values: string | string[], on: boolean) {
   const next = new Set(scope.value[key])
@@ -204,22 +258,10 @@ function bulkState(key: ScopeList, shown: string[], query: string): BulkState {
 }
 
 function applyBulk(key: ScopeList, state: BulkState, on: boolean) {
-  if (!on && !state.filtered) scope.value = { ...scope.value, [key]: key === 'tool_names' ? heldOptIn() : [] }
+  if (!on && !state.filtered) scope.value = { ...scope.value, [key]: [] }
   else toggle(key, state.shown, on)
 }
 
-/** The opt-in actions ticked: "Uncheck all" acts on ordinary actions only, so these survive it. */
-function heldOptIn(): string[] {
-  const optIn = new Set(optInTools.value.map(tool => tool.name))
-  return scope.value.tool_names.filter(name => optIn.has(name))
-}
-
-// Ordinary actions only, and the state ignores ticked opt-in actions:
-// "Check all" must never grant one, and one ticked must not enable "Uncheck all".
-const toolBulk = computed(() => {
-  const state = bulkState('tool_names', regularTools.value.map(t => t.name), '')
-  return { ...state, canUncheck: scope.value.tool_names.length > heldOptIn().length }
-})
 const tableBulk = computed(() => bulkState('table_names', visibleTables.value.map(t => t.qname), tableSearch.value))
 const chatBulk = computed(() => bulkState('chat_jids', visibleChats.value.flatMap(membersOf), search.value))
 
@@ -287,172 +329,125 @@ async function addByNumber() {
 
 <template>
   <!--
-    Fills its dialog. From md up, actions and the table/chat axis sit side by
-    side, so the list gets nearly the dialog's full height and scrolls inside
-    itself — stacked, five tool descriptions leave it a row or two and the whole
-    dialog scrolls instead. Every min-w-0 on the way down is what lets a long
-    table name truncate rather than widen the dialog.
+    One step at a time; the flow around it supplies the question and the
+    buttons. Each section fills the space left and scrolls inside itself, and
+    every min-w-0 on the way down is what lets a long name truncate rather than
+    widen the dialog.
   -->
-  <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-6 md:flex-row">
+  <div class="flex min-h-0 min-w-0 flex-1 flex-col">
     <!-- ── actions ─────────────────────────────────────────────────────── -->
-    <section class="shrink-0 space-y-3 md:min-h-0 md:min-w-0 md:flex-1 md:shrink md:overflow-y-auto">
-      <div>
-        <h3 class="text-sm font-medium">
-          Actions
-        </h3>
-        <p class="text-xs text-muted-foreground">
-          What this token is allowed to do.
-        </p>
+    <section v-if="section === 'actions'" class="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto pr-1">
+      <div v-if="toolsLoading" class="space-y-3" aria-busy="true">
+        <span class="sr-only">Loading actions…</span>
+        <Skeleton v-for="n in 4" :key="n" class="h-14 w-full" />
       </div>
 
-      <ScopeModeRadio
-        :model-value="scope.all_tools"
-        name="tools"
-        all-label="All actions"
-        some-label="Only selected actions"
-        :bulk="toolBulk"
-        @update:model-value="scope = { ...scope, all_tools: $event }"
-        @bulk="applyBulk('tool_names', toolBulk, $event)"
-      />
-
-      <div v-if="!scope.all_tools" class="space-y-2 rounded-md border p-3">
-        <div v-if="toolsLoading" class="space-y-3" aria-busy="true">
-          <span class="sr-only">Loading actions…</span>
-          <div v-for="n in 3" :key="n" class="flex items-start gap-3">
-            <Skeleton class="mt-0.5 size-4 rounded-sm" />
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <Skeleton class="h-4 w-40" />
-              <Skeleton class="h-3 w-full" />
-            </div>
-          </div>
-        </div>
-
-        <template v-else>
-          <div
-            v-for="tool in regularTools"
-            :key="tool.name"
-            class="flex items-start gap-3"
-          >
-            <Checkbox
-              :id="`tool-${tool.name}`"
-              :model-value="scope.tool_names.includes(tool.name)"
-              class="mt-0.5"
-              @update:model-value="toggle('tool_names', tool.name, $event === true)"
-            />
-            <div class="min-w-0 flex-1">
-              <Label :for="`tool-${tool.name}`" class="flex items-center gap-2 font-normal">
-                {{ tool.title }}
-                <Badge :variant="tool.readOnly ? 'secondary' : 'outline'" class="text-[10px]">
-                  {{ tool.readOnly ? 'read' : 'write' }}
-                </Badge>
-              </Label>
-              <p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-                {{ tool.description }}
-              </p>
-            </div>
-          </div>
-        </template>
-      </div>
-
-      <!--
-        Opt-in actions, outside the All / Only selected switch: "All actions"
-        never includes them, so an existing token does not gain one because the
-        server was upgraded. Ticked here, in either mode.
-      -->
-      <div v-if="optInTools.length > 0" class="space-y-2 rounded-md border border-dashed p-3">
-        <div>
-          <p class="text-sm font-medium">
-            Opt-in actions
-          </p>
-          <p class="text-xs text-muted-foreground">
-            Not included in "All actions": tick each one this token may use, in either mode. They act only in the chats the token can read.
-          </p>
-        </div>
-        <div
-          v-for="tool in optInTools"
-          :key="tool.name"
-          class="flex items-start gap-3"
+      <template v-else>
+        <RadioGroup
+          :model-value="preset"
+          class="grid gap-2 sm:grid-cols-2"
+          @update:model-value="pickPreset($event as ToolPreset)"
         >
-          <Checkbox
-            :id="`tool-${tool.name}`"
-            :model-value="scope.tool_names.includes(tool.name)"
-            class="mt-0.5"
-            @update:model-value="toggle('tool_names', tool.name, $event === true)"
-          />
-          <div class="min-w-0 flex-1">
-            <Label :for="`tool-${tool.name}`" class="flex items-center gap-2 font-normal">
-              {{ tool.title }}
-              <Badge :variant="tool.readOnly ? 'secondary' : 'outline'" class="text-[10px]">
-                {{ tool.readOnly ? 'read' : 'write' }}
-              </Badge>
-            </Label>
-            <p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-              {{ tool.description }}
-            </p>
-          </div>
-        </div>
-      </div>
+          <Label
+            v-for="choice in presets"
+            :key="choice"
+            :for="`preset-${choice}`"
+            class="flex cursor-pointer items-start gap-3 rounded-md border p-3 font-normal has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-accent/50"
+          >
+            <RadioGroupItem :id="`preset-${choice}`" :value="choice" class="mt-0.5" />
+            <span class="min-w-0 flex-1">
+              <span class="block text-sm font-medium">{{ presetCopy(choice).title }}</span>
+              <span class="block text-xs text-muted-foreground">{{ presetCopy(choice).blurb }}</span>
+            </span>
+          </Label>
+        </RadioGroup>
 
-      <!--
-        Sending acts on a real phone number or Telegram account, and both
-        services restrict accounts that behave like bulk senders. Said here,
-        where the decision to grant it is made, rather than after the fact.
-      -->
-      <template v-if="canSend">
-        <NoticeCard title="Sending can get this account banned">
-          <template #description>
-            <p class="mt-1 text-xs text-muted-foreground">
-              Your AI assistant will send from your real {{ kind === 'telegram' ? 'Telegram' : 'WhatsApp' }}
-              account. Sending many messages, messaging people who have not
-              messaged you first, or repeating the same text can get the account
-              restricted or permanently banned. Keep volume low, and consider
-              limiting the token to selected chats.
-            </p>
-          </template>
-        </NoticeCard>
+        <TooltipProvider :delay-duration="150">
+          <div
+            v-for="group in toolGroups"
+            :key="group.category"
+            class="space-y-2 rounded-md border p-3"
+          >
+            <div class="flex items-start gap-3">
+              <Checkbox
+                v-if="group.tools.some(isOrdinaryTool)"
+                :id="`group-${group.category}`"
+                :model-value="groupState(group.tools)"
+                class="mt-0.5"
+                @update:model-value="setTools(group.tools.filter(isOrdinaryTool), $event === true)"
+              >
+                <template #default="{ state }">
+                  <MinusIcon v-if="state === 'indeterminate'" class="size-3.5" />
+                  <CheckIcon v-else class="size-3.5" />
+                </template>
+              </Checkbox>
+              <span v-else class="size-4 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <Label :for="`group-${group.category}`" class="text-sm font-medium">{{ group.title }}</Label>
+                <p class="text-xs text-muted-foreground">
+                  {{ group.blurb }}
+                </p>
+              </div>
+            </div>
 
-        <div class="space-y-2 rounded-md border p-3">
-          <div class="flex items-start gap-3">
-            <Checkbox
-              id="send-disclaimer-on"
-              :model-value="disclaimer !== null"
-              class="mt-0.5"
-              @update:model-value="toggleDisclaimer($event === true)"
-            />
-            <div class="min-w-0 flex-1">
-              <Label for="send-disclaimer-on" class="font-normal">
-                Add a disclaimer to sent messages
-              </Label>
-              <p class="mt-0.5 text-xs text-muted-foreground">
-                Added on its own line at the end of every message this token sends,
-                so recipients know it came through an assistant.
-              </p>
+            <div
+              v-for="tool in group.tools"
+              :key="tool.name"
+              class="flex items-start gap-3 pl-7"
+            >
+              <Checkbox
+                :id="`tool-${tool.name}`"
+                :model-value="grantsTool(scope, tool)"
+                class="mt-0.5"
+                @update:model-value="setTools([tool], $event === true)"
+              />
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Label :for="`tool-${tool.name}`" class="font-normal">{{ tool.title }}</Label>
+                  <Badge :variant="tool.readOnly ? 'secondary' : 'outline'" class="text-[10px]">
+                    {{ tool.readOnly ? 'read' : 'write' }}
+                  </Badge>
+                  <Badge v-if="tool.optIn" variant="outline" class="border-dashed text-[10px]">
+                    opt-in
+                  </Badge>
+                  <!-- Outside the label, so asking what it does never ticks it. -->
+                  <Tooltip>
+                    <TooltipTrigger as-child>
+                      <button
+                        type="button"
+                        class="rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        :aria-label="`What ${tool.title} does`"
+                      >
+                        <InfoIcon class="size-3.5" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" class="max-w-64 space-y-1 text-left">
+                      <p>{{ tool.summary }}</p>
+                      <p v-if="tool.optIn" class="opacity-70">
+                        Not included in "Everything": granted only when ticked here.
+                      </p>
+                      <p v-if="tool.deprecated" class="opacity-70">
+                        An older name kept so existing connectors keep working. Untick once nothing uses it.
+                      </p>
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+                <p
+                  v-if="tool.allTablesOnly && !scope.all_tables && grantsTool(scope, tool)"
+                  class="mt-0.5 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  Needs “All tables”: unavailable while this token is limited to selected tables.
+                </p>
+              </div>
             </div>
           </div>
-          <div v-if="disclaimer !== null" class="space-y-1 pl-7">
-            <Input
-              :model-value="disclaimer"
-              aria-label="Disclaimer text"
-              maxlength="200"
-              :placeholder="DEFAULT_SEND_DISCLAIMER"
-              @update:model-value="disclaimer = String($event)"
-            />
-            <p v-if="!disclaimer.trim()" class="text-xs text-muted-foreground">
-              Blank — messages will be sent without a disclaimer.
-            </p>
-          </div>
-        </div>
+        </TooltipProvider>
       </template>
     </section>
 
-    <Separator class="shrink-0 md:hidden" />
-
     <!-- ── tables (databases only) ─────────────────────────────────────── -->
-    <section v-if="isDatabase" class="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+    <section v-if="section === 'reach' && isDatabase" class="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
       <div class="shrink-0">
-        <h3 class="text-sm font-medium">
-          Tables
-        </h3>
         <p class="text-xs text-muted-foreground">
           Which tables this token can reach. Checked against the query plan before
           any row is read, so a query that joins outside this list is refused
@@ -528,11 +523,8 @@ async function addByNumber() {
     </section>
 
     <!-- ── chats (WhatsApp and Telegram), folders (IMAP) ───────────────── -->
-    <section v-else class="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+    <section v-else-if="section === 'reach'" class="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
       <div class="shrink-0">
-        <h3 class="text-sm font-medium">
-          {{ chatAxis.title }}
-        </h3>
         <p class="text-xs text-muted-foreground">
           {{ chatAxis.blurb }}
         </p>
@@ -673,5 +665,68 @@ async function addByNumber() {
         </div>
       </div>
     </section>
+
+    <!-- ── sending (only while the scope can send) ─────────────────────── -->
+    <section v-else-if="section === 'sending'" class="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
+      <NoticeCard title="Sending can get this account banned">
+        <template #description>
+          <p class="mt-1 text-xs text-muted-foreground">
+            Your AI assistant will send from your real {{ kind === 'telegram' ? 'Telegram' : 'WhatsApp' }}
+            account. Sending many messages, messaging people who have not
+            messaged you first, or repeating the same text can get the account
+            restricted or permanently banned. Keep volume low, and consider
+            limiting the token to selected chats.
+          </p>
+        </template>
+      </NoticeCard>
+
+      <div class="space-y-2 rounded-md border p-3">
+        <div class="flex items-start gap-3">
+          <Checkbox
+            id="send-disclaimer-on"
+            :model-value="disclaimer !== null"
+            class="mt-0.5"
+            @update:model-value="toggleDisclaimer($event === true)"
+          />
+          <div class="min-w-0 flex-1">
+            <Label for="send-disclaimer-on" class="font-normal">
+              Add a disclaimer to sent messages
+            </Label>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              Added on its own line at the end of every message, caption and
+              forwarded message this token sends, and to a poll's question, so
+              recipients know it came through an assistant. Reactions carry none.
+            </p>
+          </div>
+        </div>
+        <div v-if="disclaimer !== null" class="space-y-1 pl-7">
+          <Input
+            :model-value="disclaimer"
+            aria-label="Disclaimer text"
+            maxlength="200"
+            :placeholder="DEFAULT_SEND_DISCLAIMER"
+            @update:model-value="disclaimer = String($event)"
+          />
+          <p v-if="!disclaimer.trim()" class="text-xs text-muted-foreground">
+            Blank — messages will be sent without a disclaimer.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── review ──────────────────────────────────────────────────────── -->
+    <TokenScopeReview
+      v-else-if="section === 'review'"
+      :database="isDatabase"
+      :scope="scope"
+      :tools="catalogue"
+      :reach-title="reachNounOf(kind)"
+      :all-label="isDatabase ? 'All tables the connection can read' : chatAxis.all"
+      :chat-names="selectedChats.map(chat => chat.name)"
+      :can-send="canSend"
+      :disclaimer="disclaimer"
+      :basics="basics ?? []"
+      @goto="emit('goto', $event)"
+    />
   </div>
 </template>

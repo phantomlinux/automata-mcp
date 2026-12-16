@@ -1,10 +1,11 @@
+import { assertNever } from '#shared/connection'
 import type { AppInstance } from './app-db'
 import type { EvolutionClient } from './evolution'
 import type { MentionDirectory } from './mentions'
 import { addSenderNames, applyMentions, authorName, contactsToDirectory, meaningfulName, mentionDirectory, mentionedJidsOf } from './mentions'
 import { senderNames } from './sender-names'
 import type { ChatActivityRow, MessageSender } from './evolution-db'
-import { canReadMessages, lastMessagePayloads, listAccountMessagesPage, listChatActivity, listMessagesPage, senderOf } from './evolution-db'
+import { canReadMessages, lastMessagePayloads, listAccountMessagesPage, listChatActivity, listMessagesPage, senderOf, WRAPPER_KEYS } from './evolution-db'
 import type { LidLinks } from './whatsapp-identity'
 import { canonicalJid, lidLinks, linkedJidOf, phoneNumberBehind, phoneNumberOf } from './whatsapp-identity'
 import type { GroupInfo } from './whatsapp-groups'
@@ -310,7 +311,7 @@ async function walkFindChats(instance: AppInstance, window: { limit: number, off
         lastMessageAt: isoFromEpochSeconds(row.lastMessage?.messageTimestamp),
         // Unwrapped for the same reason the read path is: an album item or an
         // edited caption previews as blank otherwise.
-        lastMessagePreview: previewOf(classifyContent(row.lastMessage?.message).payload),
+        lastMessagePreview: chatPreviewOf(row.lastMessage?.message),
       })
     }
 
@@ -458,7 +459,7 @@ async function withPreviews(instance: AppInstance, chats: ListedChat[]): Promise
     const payload = payloads.get(lastRowId)
     return payload === undefined
       ? chat
-      : { ...chat, lastMessagePreview: previewOf(classifyContent(payload).payload) }
+      : { ...chat, lastMessagePreview: chatPreviewOf(payload) }
   })
 }
 
@@ -647,6 +648,8 @@ export interface MessageQuery {
    * out; see `read-messages`.
    */
   includeReactions?: boolean
+  /** Only messages strictly after this one, oldest first (`listMessagesPage`'s `after`). */
+  after?: { ts: number, id: string }
 }
 
 /**
@@ -672,6 +675,12 @@ export interface MessagePage {
    * never reported as complete.
    */
   hasMore: boolean
+  /**
+   * The newest stored row this page covered, control records included (they
+   * are read and dropped every time otherwise), for the read cursor (#273).
+   * Absent when the page is empty.
+   */
+  newest?: { ts: number, id: string }
   /**
    * Distinct messages in the range, counted over the same deduplicated set the
    * page was cut from — so it counts the range asked for, not the chat, and not
@@ -718,7 +727,7 @@ export async function listMessages(
   chat: readonly [string, ...string[]],
   query: MessageQuery = {},
 ): Promise<MessagePage> {
-  const { limit = 50, page = 1, since, until, includeReactions = true } = query
+  const { limit = 50, page = 1, since, until, includeReactions = true, after } = query
 
   const { records, hasMore, total } = await listMessagesPage(instance, {
     jids: chat,
@@ -727,7 +736,13 @@ export async function listMessages(
     since,
     until,
     includeReactions,
+    after,
   })
+  // Newest first, or oldest first after a cursor.
+  const newestRow = after ? records[records.length - 1] : records[0]
+  const newest = newestRow?.key?.id && typeof newestRow.messageTimestamp === 'number'
+    ? { ts: newestRow.messageTimestamp, id: newestRow.key.id }
+    : undefined
 
   // What is in the payload at all, which the SQL cannot ask: see
   // `classifyContent`. The reaction filter has no second layer here — the query
@@ -789,6 +804,7 @@ export async function listMessages(
     // the conversation. Deliberately not computed from `total` either, exact
     // though that now is; see `MessagePage`.
     hasMore,
+    ...(newest && { newest }),
     total,
     protocolMessagesExcluded,
   }
@@ -1195,28 +1211,6 @@ interface ContactInfo {
 const PROTOCOL_MESSAGE_EDIT = 14
 
 /**
- * Transparent `FutureProofMessage` wrappers: `{ message: Message }` and nothing
- * else.
- *
- * Baileys' `normalizeMessageContent` unwraps this shape, but the rc.9 Evolution
- * 2.3.7 pins does not know `associatedChildMessage` (added upstream later, PR
- * #1874) — and `prepareMessage` types a row with `getContentType()` on the
- * *raw*, un-normalized payload regardless, so the wrapper name is what reaches
- * us as `messageType`. Official WhatsApp clients produce these for album media
- * and for a caption edit; Baileys' own album sender does not, which is why they
- * went unnoticed until a caller reported empty rows.
- *
- * `ephemeralMessage` and the `viewOnceMessage*` family are deliberately absent.
- * They are transparent wrappers too, but unwrapping a view-once photo to a bare
- * `[image]` presents it as an ordinary photo, which it is not — doing that
- * honestly needs its own marker, and that is a separate decision. The one
- * exception is a view-once wrapper around a buttons/list/template/interactive
- * message (`viewOnceInteractive`), which bots use as a carrier and which holds
- * no photo to misrepresent.
- */
-const WRAPPER_KEYS = ['associatedChildMessage', 'editedMessage', 'documentWithCaptionMessage'] as const
-
-/**
  * Bounded rather than recursive. The payload is always JSON-derived, so a cycle
  * is not reachable and no visited-set is needed; this only caps an absurdly
  * nested one. Falling out of the loop still wrapped leaves the row reading
@@ -1231,6 +1225,29 @@ interface NormalizedMessage {
   type?: string
   editOf?: string
   unreadable?: UnreadableReason
+}
+
+/**
+ * A row's `type` as read-messages reports it: the stored type, or, for a
+ * wrapped row (an edit, an album item), the type of what it wraps. Search
+ * calls this so the same message never carries two types (#282).
+ */
+export function messageTypeOf(message: unknown, messageType?: string): string | undefined {
+  return classifyContent(message, messageType).type ?? undefined
+}
+
+/**
+ * The text of a plain text message (`conversation` / `extendedTextMessage`),
+ * after the same unwrapping read-messages does — an edit forwards its new
+ * text. Undefined for anything else: media, control records, encrypted edits.
+ */
+export function plainTextOf(message: unknown): string | undefined {
+  const content = classifyContent(message)
+  if (content.noise || content.unreadable || !content.payload) return undefined
+  const { conversation, extendedTextMessage } = content.payload
+  if (typeof conversation === 'string' && conversation !== '') return conversation
+  if (typeof extendedTextMessage?.text === 'string' && extendedTextMessage.text !== '') return extendedTextMessage.text
+  return undefined
 }
 
 /**
@@ -1317,19 +1334,22 @@ export interface WhatsappMediaInfo {
 }
 
 /** Payload key → the `mediaType` callers see. Baileys' media message types. */
-const MEDIA_KINDS: ReadonlyArray<readonly [string, string]> = [
+const MEDIA_KINDS = [
   ['imageMessage', 'image'],
   ['videoMessage', 'video'],
   ['ptvMessage', 'video-note'],
   ['audioMessage', 'audio'],
   ['documentMessage', 'document'],
   ['stickerMessage', 'sticker'],
-]
+] as const
+
+/** A media node's kind. A voice note is `audio` here; `mediaOfNode` tells the two apart. */
+export type WhatsappMediaKind = typeof MEDIA_KINDS[number][1]
 
 /** The media node a payload carries: its payload key, its kind, and the node itself. */
 export interface WhatsappMediaNode {
   key: string
-  kind: string
+  kind: WhatsappMediaKind
   node: Record<string, any>
   /** The sender marked it view-once, on the node itself rather than with a wrapper. */
   viewOnce: boolean
@@ -1503,11 +1523,27 @@ function nestedContextInfo(payload: Record<string, any> | undefined): unknown {
  * than an "Invalid Date" for anything that does not parse — the callers all treat
  * a missing timestamp as a thing to render as a dash, not as an error.
  */
-function isoFromEpochSeconds(value: number | string | undefined | null): string | undefined {
+export function isoFromEpochSeconds(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') return undefined
   const seconds = Number(value)
   if (!Number.isFinite(seconds) || seconds <= 0) return undefined
   return new Date(seconds * 1000).toISOString()
+}
+
+/**
+ * A chat listing's last-message preview. An encrypted edit (or other
+ * encrypted content) has nothing readable, and a blank preview reads as a
+ * broken or empty message (#277): it gets a marker instead. Never the
+ * pre-edit text — that is not what the message says now.
+ */
+function chatPreviewOf(message: unknown): string | undefined {
+  const content = classifyContent(message)
+  switch (content.unreadable) {
+    case 'encrypted-edit': return '[edited message]'
+    case 'encrypted-content': return '[encrypted message]'
+    case undefined: return previewOf(content.payload)
+    default: return assertNever(content.unreadable)
+  }
 }
 
 /**

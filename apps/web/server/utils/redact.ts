@@ -45,6 +45,7 @@ export function isMcpPath(path: string | undefined): boolean {
   if (!path) return false
   const [pathname] = path.split('?')
   return pathname === '/mcp' || pathname!.startsWith('/mcp/') || pathname!.startsWith(MEDIA_ROUTE_PREFIX)
+    || pathname!.startsWith(UPLOAD_ROUTE_PREFIX)
 }
 
 /**
@@ -53,3 +54,11 @@ export function isMcpPath(path: string | undefined): boolean {
  * carries a signature, so it is redacted like `/mcp/<token>`.
  */
 export const MEDIA_ROUTE_PREFIX = '/mcp-media/'
+
+/**
+ * Upload links (`server/routes/mcp-upload/`, send-uploads.ts). On the MCP side
+ * of the auth split so no session cookie is ever read there, its body capped by
+ * the route itself rather than the API middleware, and the path, which holds
+ * the link's secret, redacted like `/mcp/<token>`.
+ */
+export const UPLOAD_ROUTE_PREFIX = '/mcp-upload/'

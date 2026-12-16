@@ -606,6 +606,6 @@ WhatsApp whenever someone calls it:
    `eventId` it has already handled — or at least to check what it already
    answered before replying, so one notice never gets two replies.
 
-Replies the agent sends through `send-text-message` don't wake it again:
+Replies the agent sends through Automata's send tools don't wake it again:
 messages sent through Automata never count, even when they contain the bot's
 name.

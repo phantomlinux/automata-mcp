@@ -71,12 +71,7 @@ const startsReadOnly = computed(() => {
 // Read on every load: it seeds a read-only token's default scope, and it names
 // the opt-in actions the token list's scope summaries must account for ("All
 // actions" leaves them out). An in-memory read on the server, no backend call.
-// The explicit key is shared with TokenScopeFields, which renders the same list:
-// Nuxt keys per call site by default, so the two were fetching it twice.
-const { data: toolCatalogue } = await useFetch<{ tools: McpToolInfo[] }>(
-  () => `/api/instances/${props.instanceId}/mcp-tools`,
-  { key: `mcp-tools-${props.instanceId}`, lazy: true },
-)
+const { data: toolCatalogue } = await useToolCatalogue(props.instanceId)
 const catalogueTools = computed(() => toolCatalogue.value?.tools)
 
 function initialScope(): TokenScope {
@@ -131,6 +126,15 @@ interface TokenRow {
 
 type ExpiryChoice = '30d' | '90d' | '1y' | 'never'
 
+const EXPIRY_CHOICES: ExpiryChoice[] = ['30d', '90d', '1y', 'never']
+const EXPIRY_WORDS: Record<ExpiryChoice, string> = { '30d': 'In 30 days', '90d': 'In 90 days', '1y': 'In 1 year', 'never': 'Never' }
+const EXPIRY_AFTER_APPROVAL_WORDS: Record<ExpiryChoice, string> = {
+  '30d': '30 days after approval',
+  '90d': '90 days after approval',
+  '1y': '1 year after approval',
+  'never': 'Never',
+}
+
 const isPending = (token: TokenRow) => token.request?.status === 'pending' && !token.revoked
 /** Approved, but its holder has not collected a secret: "Get token". */
 const awaitsSecret = (token: TokenRow) => !token.secretIssued && !isPending(token) && !token.revoked && !token.expired
@@ -143,8 +147,8 @@ const createOpen = ref(false)
 const newLabel = ref('')
 const newExpiry = ref<ExpiryChoice>('90d')
 const newScope = ref<TokenScope>(openScope())
-/** Off until an admin turns it on; see TokenScopeFields. */
-const newDisclaimer = ref<string | null>(null)
+/** On for every new token (see openCreate); the owner may turn it off. */
+const newDisclaimer = ref<string | null>(DEFAULT_SEND_DISCLAIMER)
 const revealed = ref<string | null>(null)
 /** A rotated token's new webhook signing secret: shown once, after the token. */
 const revealedWebhookSecret = ref<string | null>(null)
@@ -191,6 +195,19 @@ const assigneeOptions = computed(() =>
   (assignable.value?.members ?? []).filter(m => m.implicit || m.assigned),
 )
 
+/** The basics as the review step lists them. */
+const createBasics = computed(() => [
+  { label: 'Name', value: newLabel.value.trim() || '—' },
+  ...(assigneeOptions.value.length > 1
+    ? [{ label: 'Issued to', value: assigneeOptions.value.find(m => m.userId === newAssignee.value)?.email ?? '—' }]
+    : []),
+  { label: 'Expires', value: EXPIRY_WORDS[newExpiry.value] },
+])
+const editBasics = computed(() => [
+  { label: 'Name', value: editLabel.value.trim() || '—' },
+  ...(approving.value ? [{ label: 'Expires', value: EXPIRY_AFTER_APPROVAL_WORDS[approveExpiry.value] }] : []),
+])
+
 const howTo = ref<TokenRow | null>(null)
 const clientsOf = ref<TokenRow | null>(null)
 /** Whose tool-call history is open. See ToolCallsDialog. */
@@ -223,7 +240,9 @@ function openCreate() {
   newLabel.value = ''
   newExpiry.value = '90d'
   newScope.value = initialScope()
-  newDisclaimer.value = null
+  // On by default for every new token (owner can turn it off): people receiving
+  // an agent's messages should be able to tell. Existing tokens keep theirs.
+  newDisclaimer.value = DEFAULT_SEND_DISCLAIMER
   newAssignee.value = user.value?.id ?? ''
   createOpen.value = true
   if (props.canManage) refreshAssignable()
@@ -673,107 +692,89 @@ function statusOf(token: TokenRow) {
     </Card>
 
     <Dialog v-model:open="createOpen">
-      <DialogContent class="flex max-h-[90vh] flex-col overflow-hidden sm:max-w-2xl md:max-w-5xl">
+      <DialogContent class="flex h-[min(90vh,46rem)] flex-col overflow-hidden sm:max-w-2xl">
         <DialogHeader class="shrink-0">
           <DialogTitle>{{ canManage ? 'New connector token' : 'Request a connector token' }}</DialogTitle>
-          <DialogDescription>
-            Name it after where you will use it, so you know which to revoke later.
-            <template v-if="!canManage">
-              Whoever manages this connection reviews the request and may change
-              what it can reach. Once approved, get the token from this page.
-            </template>
+          <DialogDescription v-if="canManage">
+            A few questions, then the token is shown once.
+          </DialogDescription>
+          <DialogDescription v-else>
+            Whoever manages this connection reviews the request and may change
+            what it can reach. Once approved, get the token from this page.
           </DialogDescription>
         </DialogHeader>
 
-        <!--
-          The body takes the height left between header and footer, and the
-          scope list inside it absorbs the slack — so the dialog itself does
-          not scroll. overflow-y-auto here only bites on a very short viewport.
-        -->
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
-          <div class="shrink-0 space-y-2">
-            <Label for="token-label">Name</Label>
-            <Input id="token-label" v-model="newLabel" placeholder="Work laptop" />
-          </div>
+        <TokenSetupFlow
+          v-model="newScope"
+          v-model:disclaimer="newDisclaimer"
+          :instance-id="instanceId"
+          :kind="kind"
+          :basics="createBasics"
+          :basics-check="newLabel.trim() ? true : 'Give the token a name.'"
+          :submit-label="canManage ? 'Create token' : 'Send request'"
+          :busy-label="canManage ? 'Creating…' : 'Sending…'"
+          :busy="canManage ? minting : creating"
+          @cancel="createOpen = false"
+          @submit="canManage ? create() : request()"
+        >
+          <template #basics>
+            <div class="space-y-2">
+              <Label for="token-label">Name</Label>
+              <Input id="token-label" v-model="newLabel" placeholder="Work laptop" />
+              <p class="text-xs text-muted-foreground">
+                Name it after where you will use it, so you know which to revoke later.
+              </p>
+            </div>
 
-          <!--
-            Only people who already reach this connection are offered: the
-            server refuses a token for anyone else, because it would authenticate
-            as nobody and answer 401 on every call while still rendering as
-            "Active". Assigning the connection is a separate, deliberate act —
-            see AssignConnectionDialog.
-          -->
-          <div v-if="assigneeOptions.length > 1" class="shrink-0 space-y-2">
-            <Label for="token-assignee">Issue to</Label>
-            <Select v-model="newAssignee">
-              <SelectTrigger id="token-assignee">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem
-                  v-for="member in assigneeOptions"
-                  :key="member.userId"
-                  :value="member.userId"
-                >
-                  {{ member.email }}{{ member.userId === user?.id ? ' (you)' : '' }}
-                </SelectItem>
-              </SelectContent>
-            </Select>
-            <p class="text-xs text-muted-foreground">
-              They can revoke it or issue themselves a new secret for it, but not
-              change what it reaches.
-            </p>
-          </div>
+            <!--
+              Only people who already reach this connection are offered: the
+              server refuses a token for anyone else, because it would authenticate
+              as nobody and answer 401 on every call while still rendering as
+              "Active". Assigning the connection is a separate, deliberate act —
+              see AssignConnectionDialog.
+            -->
+            <div v-if="assigneeOptions.length > 1" class="space-y-2">
+              <Label for="token-assignee">Issue to</Label>
+              <Select v-model="newAssignee">
+                <SelectTrigger id="token-assignee">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem
+                    v-for="member in assigneeOptions"
+                    :key="member.userId"
+                    :value="member.userId"
+                  >
+                    {{ member.email }}{{ member.userId === user?.id ? ' (you)' : '' }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p class="text-xs text-muted-foreground">
+                They can revoke it or issue themselves a new secret for it, but not
+                change what it reaches.
+              </p>
+            </div>
 
-          <div class="shrink-0 space-y-2">
-            <Label for="token-expiry">Expires</Label>
-            <Select v-model="newExpiry">
-              <SelectTrigger id="token-expiry">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="30d">
-                  In 30 days
-                </SelectItem>
-                <SelectItem value="90d">
-                  In 90 days
-                </SelectItem>
-                <SelectItem value="1y">
-                  In 1 year
-                </SelectItem>
-                <SelectItem value="never">
-                  Never
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          <Separator class="shrink-0" />
-
-          <TokenScopeFields
-            v-model="newScope"
-            v-model:disclaimer="newDisclaimer"
-            :instance-id="instanceId"
-            :kind="kind"
-          />
-        </div>
-
-        <DialogFooter class="shrink-0">
-          <Button variant="ghost" @click="createOpen = false">
-            Cancel
-          </Button>
-          <Button v-if="canManage" :disabled="minting" @click="create">
-            {{ creating ? 'Creating…' : 'Create token' }}
-          </Button>
-          <Button v-else :disabled="creating" @click="request">
-            {{ creating ? 'Sending…' : 'Send request' }}
-          </Button>
-        </DialogFooter>
+            <div class="space-y-2">
+              <Label for="token-expiry">Expires</Label>
+              <Select v-model="newExpiry">
+                <SelectTrigger id="token-expiry">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-for="choice in EXPIRY_CHOICES" :key="choice" :value="choice">
+                    {{ EXPIRY_WORDS[choice] }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </template>
+        </TokenSetupFlow>
       </DialogContent>
     </Dialog>
 
     <Dialog :open="Boolean(editing)" @update:open="value => { if (!value) editing = null }">
-      <DialogContent class="flex max-h-[90vh] flex-col overflow-hidden sm:max-w-2xl md:max-w-5xl">
+      <DialogContent class="flex h-[min(90vh,46rem)] flex-col overflow-hidden sm:max-w-2xl">
         <DialogHeader class="shrink-0">
           <DialogTitle>{{ approving ? 'Approve' : 'Edit' }} “{{ editing?.label }}”</DialogTitle>
           <DialogDescription v-if="approving">
@@ -787,53 +788,43 @@ function statusOf(token: TokenRow) {
           </DialogDescription>
         </DialogHeader>
 
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
-          <div class="shrink-0 space-y-2">
-            <Label for="edit-token-label">Name</Label>
-            <Input id="edit-token-label" v-model="editLabel" />
-          </div>
+        <TokenSetupFlow
+          v-if="editing"
+          :key="editing.id"
+          v-model="editScope"
+          v-model:disclaimer="editDisclaimer"
+          :instance-id="instanceId"
+          :kind="kind"
+          start-at="review"
+          :basics="editBasics"
+          :basics-check="editLabel.trim() ? true : 'Give the token a name.'"
+          :submit-label="approving ? 'Approve' : 'Save'"
+          busy-label="Saving…"
+          :busy="saving"
+          @cancel="editing = null"
+          @submit="saveEdit"
+        >
+          <template #basics>
+            <div class="space-y-2">
+              <Label for="edit-token-label">Name</Label>
+              <Input id="edit-token-label" v-model="editLabel" />
+            </div>
 
-          <div v-if="approving" class="shrink-0 space-y-2">
-            <Label for="approve-token-expiry">Expires</Label>
-            <Select v-model="approveExpiry">
-              <SelectTrigger id="approve-token-expiry">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="30d">
-                  30 days after approval
-                </SelectItem>
-                <SelectItem value="90d">
-                  90 days after approval
-                </SelectItem>
-                <SelectItem value="1y">
-                  1 year after approval
-                </SelectItem>
-                <SelectItem value="never">
-                  Never
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          <Separator class="shrink-0" />
-
-          <TokenScopeFields
-            v-model="editScope"
-            v-model:disclaimer="editDisclaimer"
-            :instance-id="instanceId"
-            :kind="kind"
-          />
-        </div>
-
-        <DialogFooter class="shrink-0">
-          <Button variant="ghost" @click="editing = null">
-            Cancel
-          </Button>
-          <Button :disabled="saving" @click="saveEdit">
-            {{ saving ? 'Saving…' : approving ? 'Approve' : 'Save' }}
-          </Button>
-        </DialogFooter>
+            <div v-if="approving" class="space-y-2">
+              <Label for="approve-token-expiry">Expires</Label>
+              <Select v-model="approveExpiry">
+                <SelectTrigger id="approve-token-expiry">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-for="choice in EXPIRY_CHOICES" :key="choice" :value="choice">
+                    {{ EXPIRY_AFTER_APPROVAL_WORDS[choice] }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </template>
+        </TokenSetupFlow>
       </DialogContent>
     </Dialog>
 

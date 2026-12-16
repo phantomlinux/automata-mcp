@@ -25,8 +25,15 @@ export interface WhatsappMediaTarget {
  * for a message with no downloadable file or one that is view-once.
  */
 export async function findWhatsappMedia(auth: WhatsappAuth, jid: string, messageId: string): Promise<WhatsappMediaTarget> {
-  // Asserts `jid` first; adds the same person's other JID only if the token
-  // reaches it too. A message is then looked up inside those chats only.
+  return mediaTargetOf(await findScopedMessage(auth, jid, messageId))
+}
+
+/**
+ * The stored row of `messageId`, looked up inside `jid` only: 403 for a chat
+ * out of scope, 404 for no such message in it. Asserts `jid` first; adds the
+ * same person's other JID only if the token reaches it too.
+ */
+export async function findScopedMessage(auth: WhatsappAuth, jid: string, messageId: string): Promise<StoredMessage> {
   const links = await lidLinks(auth.instance)
   const chat = expandChat(auth.scope, links, jid)
 
@@ -37,7 +44,14 @@ export async function findWhatsappMedia(auth: WhatsappAuth, jid: string, message
       message: `No message with id ${messageId} in this chat. Pass a message id exactly as read-messages returned it, with the same jid.`,
     })
   }
+  return row
+}
 
+/**
+ * The downloadable file a stored row carries, or 422: no file, view-once, no
+ * recorded location, or a reference off WhatsApp's media servers.
+ */
+export function mediaTargetOf(row: StoredMessage): WhatsappMediaTarget {
   const { info, node } = whatsappMediaOf(row.message, row.messageType ?? undefined)
   if (!info || !node) {
     throw createError({

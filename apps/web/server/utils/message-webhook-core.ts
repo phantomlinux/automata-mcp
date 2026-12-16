@@ -68,8 +68,8 @@ const CHAT_JID_SHAPES = [
  * Decided on the unwrapped keys; `messageType` counts only when it names one.
  */
 const CONTROL_TYPES = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage'])
-/** `{ message }` wrappers (Baileys normalizeMessageContent + associatedChildMessage, as WRAPPER_KEYS in chats.ts). */
-export const WRAPPER_KEYS: ReadonlySet<string> = new Set([
+/** `{ message }` wrappers (Baileys normalizeMessageContent + associatedChildMessage, a superset of evolution-db.ts's WRAPPER_KEYS). */
+export const HINT_WRAPPER_KEYS: ReadonlySet<string> = new Set([
   'ephemeralMessage',
   'viewOnceMessage',
   'viewOnceMessageV2',
@@ -119,7 +119,7 @@ export function unwrapMessage(message: Rec, maxDepth = MAX_WRAPPER_DEPTH): Rec {
   let current = message
   for (let depth = 0; depth < maxDepth; depth++) {
     const keys = contentKeys(current)
-    if (keys.length !== 1 || !WRAPPER_KEYS.has(keys[0]!)) return current
+    if (keys.length !== 1 || !HINT_WRAPPER_KEYS.has(keys[0]!)) return current
     const wrapper = current[keys[0]!]
     if (!isRecord(wrapper) || !isRecord(wrapper.message)) return current
     current = wrapper.message

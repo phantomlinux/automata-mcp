@@ -26,6 +26,8 @@
 export default defineKindTool({
   name: 'list-chats',
   kind: 'whatsapp',
+  category: 'read',
+  summary: 'Lists chats, most recent first.',
   title: 'List WhatsApp chats',
   description:
     'List recent WhatsApp conversations, most recently active first, with the '

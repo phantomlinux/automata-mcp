@@ -18,11 +18,13 @@ export interface MediaInfo {
 export function mediaInfoOf(media: Api.TypeMessageMedia | undefined): MediaInfo | undefined {
   if (media instanceof Api.MessageMediaPhoto) {
     if (media.ttlSeconds || !(media.photo instanceof Api.Photo)) return undefined
-    const size = downloadedPhotoSize(media.photo)
+    const size = downloadablePhotoSize(media.photo)?.size
+    // Only inline thumbnails: no file to fetch.
+    if (size === undefined) return undefined
     return {
       mediaType: 'photo',
       mimeType: 'image/jpeg',
-      ...(size !== undefined && Number.isSafeInteger(size) && size >= 0 && { size }),
+      size,
     }
   }
 
@@ -50,18 +52,67 @@ export function mediaInfoOf(media: Api.TypeMessageMedia | undefined): MediaInfo 
 }
 
 /**
- * The size of the photo size teleproto downloads by default: the **last** entry
- * of `sizes` (`Utils.getFileInfo`), which is usually but not always the largest.
- * A progressive size reports its stages; the last stage is the whole image.
- * Treated as exact (a short or long stream fails with 502), so a teleproto bump
- * must re-check that `getFileInfo` / `iterDownload` still pick that entry
- * (checked on teleproto 1.229.0, `utils.getFileInfo` for `Api.Photo`).
+ * The photo size we download: the largest **downloadable** entry of `sizes` —
+ * a `PhotoSize` or `PhotoSizeProgressive` (its last stage is the whole image).
+ * Never a stripped (`i`), cached or path (`j`) entry: those are inline
+ * thumbnails with no file behind them, and asking `upload.getFile` for one is
+ * refused (#365: a 64×64 photo in Saved Messages failed every time with
+ * FILE_REFERENCE_EXPIRED). teleproto's own choice (`getFileInfo`) is the
+ * **last** entry whatever it is, so the download names its location itself
+ * (`downloadLocationOf`) rather than handing teleproto the message.
+ *
+ * The size is treated as exact (a short or long stream fails with 502).
  */
-function downloadedPhotoSize(photo: Api.Photo): number | undefined {
-  const last = photo.sizes[photo.sizes.length - 1]
-  if (last instanceof Api.PhotoSize) return last.size
-  if (last instanceof Api.PhotoSizeProgressive) return last.sizes[last.sizes.length - 1]
+function downloadablePhotoSize(photo: Api.Photo): { type: string, size: number } | undefined {
+  let best: { type: string, size: number } | undefined
+  for (const entry of photo.sizes) {
+    let size: number | undefined
+    if (entry instanceof Api.PhotoSize) size = entry.size
+    else if (entry instanceof Api.PhotoSizeProgressive) size = entry.sizes[entry.sizes.length - 1]
+    if (size === undefined || !Number.isSafeInteger(size) || size <= 0) continue
+    if (!best || size >= best.size) best = { type: entry.type, size }
+  }
+  return best
+}
+
+/**
+ * Where a message's file is: the `upload.getFile` location and its data
+ * centre, built from the message just fetched (its file reference is fresh).
+ * Same entry `mediaInfoOf` sized. Undefined when there is nothing to download.
+ */
+export function downloadLocationOf(message: Api.Message): { location: Api.TypeInputFileLocation, dcId: number } | undefined {
+  const media = message.media
+  if (media instanceof Api.MessageMediaPhoto && media.photo instanceof Api.Photo) {
+    const chosen = downloadablePhotoSize(media.photo)
+    if (!chosen) return undefined
+    return {
+      dcId: media.photo.dcId,
+      location: new Api.InputPhotoFileLocation({
+        id: media.photo.id,
+        accessHash: media.photo.accessHash,
+        fileReference: media.photo.fileReference,
+        thumbSize: chosen.type,
+      }),
+    }
+  }
+  if (media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document) {
+    return {
+      dcId: media.document.dcId,
+      location: new Api.InputDocumentFileLocation({
+        id: media.document.id,
+        accessHash: media.document.accessHash,
+        fileReference: media.document.fileReference,
+        thumbSize: '',
+      }),
+    }
+  }
   return undefined
+}
+
+/** Telegram's answer to a stale file reference (`FILE_REFERENCE_EXPIRED`, `_INVALID`, `_EMPTY`). */
+export function isFileReferenceError(error: unknown): boolean {
+  const code = (error as { errorMessage?: unknown } | undefined)?.errorMessage
+  return typeof code === 'string' && code.startsWith('FILE_REFERENCE_')
 }
 
 export function formatBytes(bytes: number): string {

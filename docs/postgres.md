@@ -45,25 +45,34 @@ What the checks do enforce, on every statement:
 - **No functions that reach outside the query.** Calls are resolved against
   `pg_proc` from both the statement text and the plan, read by a SQL tokenizer
   (quoted, mixed-case and commented spellings included). Operators and casts
-  backed by a user-defined SQL or PL function are refused the same way. Anything outside
+  backed by a user-defined SQL or PL function are refused the same way, and so is
+  `row.name` where Postgres could run it as `name(row)`: if `name` is a column,
+  write it without the table name in front. Anything outside
   `pg_catalog`, anything `SECURITY DEFINER`, and builtins that reach outside the
-  query are refused: `pg_read_file`, `lo_import`, `dblink`, `pg_sleep`, the
+  query are refused: `pg_read_file`, `dblink`, `pg_sleep`, every large-object
+  function (`lo_get`, `lo_open`, `lo_unlink`, …), the
   whole SQL/XML export family (`table_to_xml`, `schema_to_xml`, `query_to_xml`,
   …) and `ts_stat` / `ts_rewrite`, which read tables or run SQL text inside the
   function where the plan cannot see it. The text is
   scanned *before* `EXPLAIN` because Postgres folds an `IMMUTABLE` function with
   constant arguments during planning, leaving only its result in the plan.
+- **No conversions to a domain that runs a user-defined function.** If a
+  domain's `CHECK` calls a SQL or PL function, `'x'::that_domain` is refused, and
+  so is converting to a type that contains it. Reading, filtering on and writing
+  a column of that domain works as usual.
 - **Writes only through `run-statement`**, and only `INSERT`/`UPDATE`/`DELETE`/
   `MERGE`. DDL, `TRUNCATE`, `COPY` and `CREATE TABLE AS` are refused, and
   `run-query` runs in a read-only transaction.
 - **Bounded writes.** A statement that would change more rows than its `maxRows`
   is rolled back whole, and an `UPDATE` or `DELETE` with no `WHERE` needs
   `allowWholeTable: true`.
-- **Plans, never `ANALYZE`.** `run-query` with `explain: true` returns the plan
-  it would run instead of the rows, after the same checks. The model sends a
-  query, not `EXPLAIN` text; the server adds its own `EXPLAIN` options, so
-  nothing is executed and the server's settings are not disclosed. A plan names
-  only tables that passed the scope check.
+- **Plans without running, by default.** `run-query` with `explain: true`
+  returns the plan it would run instead of the rows, after the same checks. The
+  model sends a query, not `EXPLAIN` text; the server adds its own `EXPLAIN`
+  options, so nothing is executed and the server's settings are not disclosed.
+  A plan names only tables that passed the scope check. Only `explain-analyze`
+  runs one (see [Diagnostics](#diagnostics)), and only for a token it was
+  ticked on.
 - **Bounded time.** `run-query` takes `timeoutMs`, 10 s by default and at most
   120 s; `run-statement` 15 s by default and at most 60 s. A read that times out
   answers 504 and points at `explain: true`. When the client disconnects before
@@ -74,6 +83,37 @@ What the checks do enforce, on every statement:
   and a write is rolled back. Any single server response over 16 MiB drops the
   connection before it is buffered. Cells are clipped at 2000 characters unless
   `fullValues: true`.
+
+## Diagnostics
+
+Three tools help find why a database is slow. None changes anything.
+
+- **`analyze-db-health`** runs fixed checks and gives each finding a severity:
+  invalid indexes (critical), duplicate and never-used indexes, transaction-id
+  wraparound age, sequences close to their maximum (where inserts would start
+  failing) and the buffer cache hit ratio. Per-table findings cover only the
+  tables the token reaches, partitions included; the cache ratio and wraparound
+  age are database-wide numbers. "Never used" counts scans since statistics
+  were last reset (`statsSince`) on this server, not on replicas — an index
+  only a replica uses reads as unused here.
+- **`get-top-queries`** lists the statements taking the most time, from the
+  `pg_stat_statements` extension, by total time, mean time or overall
+  resources. It covers every statement anyone ran on the database, whatever
+  tables they touch, so a token scoped to selected tables is never offered it
+  (and the server refuses it again if asked). Without the extension it answers
+  with the steps to install it: add `pg_stat_statements` to
+  `shared_preload_libraries` (a restart), then `CREATE EXTENSION
+  pg_stat_statements;` in this database. A role that is not a superuser sees
+  other roles' query text only with `GRANT pg_read_all_stats TO claude_reader;`
+  — otherwise those rows read `<insufficient privilege>`.
+- **`explain-analyze`** is opt-in: never included in *Everything* or ticked by a
+  preset. It **runs** the read query — `EXPLAIN (ANALYZE, BUFFERS)` over the same
+  cursor `run-query` uses, after the same checks, writes refused — and returns
+  the plan with real timings, row counts and buffer use. It costs what the
+  query costs and holds the same locks while it runs, so tick it only where
+  load matters less than the answer. Timeout 10 s by default, 0.5–30 s; it is
+  cancelled on the server if the client disconnects. `run-query` with
+  `explain: true` gives the plan without running anything.
 
 **Outbound host guard.** A connection string is an address a user chose, so by
 default this server refuses one that resolves to a private or loopback address:
