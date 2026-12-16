@@ -4,6 +4,7 @@ import type { AppInstance } from './app-db'
 import type { SharedPool } from './pg-pool'
 import { staleWhileFailing } from './lookup-cache'
 import { meaningfulName, mentionedJidsOf } from './mentions'
+import { MAX_WRAPPER_DEPTH, WRAPPER_KEYS } from './message-webhook-core'
 
 /**
  * Read-only access to Evolution's own Postgres — every message this app reads.
@@ -605,23 +606,34 @@ export async function hasInboundSince(
   return row?.found === true
 }
 
-/** Rows `readChatMessagesSince` returns at most: a wake check before one POST, not a page anyone reads. */
-const WAKE_CHECK_ROWS = 200
+/** Rows per page of `readChatMessagesSince`. */
+export const WAKE_CHECK_PAGE_ROWS = 200
 
-/** One stored message as a wake-mode check reads it: payload and mentions, held in memory only. */
+/** One stored message as a wake-mode check reads it: text and mentions, held in memory only. */
 export interface WakeCheckRow {
   id?: string
   fromMe: boolean
+  /** The unwrapped content, cut down to what `textAndMentions` looks at. */
   message: unknown
-  /** `"contextInfo"` column, where 2.3.7 keeps mentions of a rewritten extendedTextMessage. */
+  /** `"contextInfo"` column, where 2.3.7 keeps mentions of a rewritten extendedTextMessage; mentions only. */
   contextInfo: unknown
+  /** Where this row sits in the window; the last one's is the next page's `after`. */
+  cursor: WakeCheckCursor
 }
 
+export interface WakeCheckCursor { at: number, key: string }
+
 /**
- * The oldest `WAKE_CHECK_ROWS` messages of one chat stamped at or after
- * `sinceSec`, the account's own included — a wake-mode webhook's live read
- * (#381): the notice goes out only if one of them triggers it. Oldest first,
- * since the notice's `since` is its first triggering message.
+ * One page of a chat's messages stamped at or after `sinceSec`, oldest first,
+ * the account's own included — a wake-mode webhook's live read (#381): the
+ * notice goes out only if one of them triggers it. `after` continues a window;
+ * fewer than `WAKE_CHECK_PAGE_ROWS` rows = its end.
+ *
+ * Copies of one message stored under the same id and second count once;
+ * reactions and protocol records are left out. Media, thumbnails and quoted
+ * messages stay in the database: the row carries each content node's `text`,
+ * `caption` and `mentionedJid` in their original places, so the caller's
+ * `textAndMentions` still decides what counts.
  *
  * Same bounds as `hasInboundSince` (read-only, statement timeout, cancelled on
  * `signal`); the text is the caller's to inspect and drop — never stored or
@@ -631,25 +643,59 @@ export async function readChatMessagesSince(
   instance: AppInstance,
   jid: string,
   sinceSec: number,
+  after: WakeCheckCursor | undefined,
   signal: AbortSignal,
 ): Promise<WakeCheckRow[]> {
   const { query } = await evolutionDbFor(instance)
   const instanceId = await resolveEvolutionInstanceId(instance)
   signal.throwIfAborted()
+  const from = after ?? { at: Math.floor(sinceSec), key: '' }
 
   return await query(sql => sql.begin('read only', async (tx) => {
     await tx`SELECT set_config('statement_timeout', ${String(INBOUND_SINCE_TIMEOUT_MS)}, true)`
+    // Copies of one message may disagree about who sent it (header): both are then looked at.
+    const ord = tx`(coalesce(m.key->>'id', m.id) || '|' || coalesce(m.key->>'fromMe', ''))`
     const statement = tx<WakeCheckRow[]>`
-      SELECT m.key->>'id' AS id,
-             (m.key->>'fromMe') IS NOT DISTINCT FROM 'true' AS "fromMe",
-             m.message,
-             m."contextInfo" AS "contextInfo"
-      FROM "Message" m
-      WHERE m."instanceId" = ${instanceId}
-        AND m.key->>'remoteJid' = ${jid}
-        AND m."messageTimestamp" >= ${Math.floor(sinceSec)}
-      ORDER BY m."messageTimestamp", m.key->>'id'
-      LIMIT ${WAKE_CHECK_ROWS}
+      WITH page AS (
+        SELECT DISTINCT ON (m."messageTimestamp", ${ord})
+               m."messageTimestamp" AS at, ${ord} AS ord,
+               m.key, m.message, m."contextInfo"
+        FROM "Message" m
+        WHERE m."instanceId" = ${instanceId}
+          AND m.key->>'remoteJid' = ${jid}
+          AND m."messageTimestamp" >= ${from.at}
+          AND (m."messageTimestamp", ${ord}) > (${from.at}, ${from.key})
+          AND (m.message ?| '{reactionMessage,protocolMessage}') IS NOT TRUE
+        ORDER BY m."messageTimestamp", ${ord}
+        LIMIT ${WAKE_CHECK_PAGE_ROWS}
+      )
+      SELECT p.key->>'id' AS id,
+             (p.key->>'fromMe') IS NOT DISTINCT FROM 'true' AS "fromMe",
+             content.reduced AS message,
+             jsonb_build_object('mentionedJid', p."contextInfo"->'mentionedJid') AS "contextInfo",
+             jsonb_build_object('at', p.at, 'key', p.ord) AS cursor
+      FROM page p
+      -- unwrapMessage in SQL: while the only content key is a wrapper, step into its message.
+      LEFT JOIN LATERAL (
+        WITH RECURSIVE unwrapped AS (
+          SELECT p.message AS node, 0 AS depth WHERE jsonb_typeof(p.message) = 'object'
+          UNION ALL
+          SELECT u.node->sole.name->'message', u.depth + 1
+          FROM unwrapped u, LATERAL (
+            SELECT min(k) AS name FROM jsonb_object_keys(u.node) k WHERE k <> 'messageContextInfo' HAVING count(*) = 1
+          ) sole
+          WHERE u.depth < ${MAX_WRAPPER_DEPTH} AND sole.name = ANY(${[...WRAPPER_KEYS]}::text[])
+            AND jsonb_typeof(u.node->sole.name->'message') = 'object'
+        )
+        SELECT jsonb_object_agg(n.key, CASE
+                 WHEN jsonb_typeof(n.value) = 'object' THEN jsonb_build_object(
+                   'text', n.value->'text', 'caption', n.value->'caption',
+                   'contextInfo', jsonb_build_object('mentionedJid', n.value->'contextInfo'->'mentionedJid'))
+                 WHEN n.key = 'conversation' THEN n.value
+               END) AS reduced
+        FROM jsonb_each((SELECT node FROM unwrapped ORDER BY depth DESC LIMIT 1)) n
+      ) content ON true
+      ORDER BY p.at, p.ord
     `
     if (signal.aborted) statement.cancel()
     const onAbort = () => statement.cancel()

@@ -4,7 +4,7 @@ import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
 import type { AppInstance, AppMcpToken, AppMessageWebhook, AppMessageWebhookEvent, Db, MessageWebhookEventStatus } from './app-db'
 import { CHAT_JID_PATTERN, MAX_CHAT_JID_LENGTH } from './chat-jid'
-import { readChatMessagesSince, readInstanceRecord, readOwnLid } from './evolution-db'
+import { readChatMessagesSince, readInstanceRecord, readOwnLid, WAKE_CHECK_PAGE_ROWS, type WakeCheckCursor, type WakeCheckRow } from './evolution-db'
 import {
   abortable,
   admitChat,
@@ -640,22 +640,32 @@ async function readOwnIds(instance: AppInstance, signal: AbortSignal): Promise<O
   return keep({ complete: true, retry: false })
 }
 
+/** A send waits at most this long for its id to be recorded. */
+const OWN_SEND_WAIT_MS = 2_000
+
 /**
  * Remember a message this app sent, so a wake word in it never wakes a
- * wake-mode webhook (the bot's reply naming the bot). Fire and forget; ids only.
+ * wake-mode webhook (the bot's reply naming the bot). Ids only. Awaited by the
+ * send tools, so it is there before the caller hears of the send; never
+ * throws, and bounded — the message has gone out, whatever happens here.
  */
-export function noteOwnSend(instance: AppInstance, result: unknown): void {
+export async function noteOwnSend(instance: AppInstance, result: unknown): Promise<void> {
   const key = typeof result === 'object' && result !== null ? (result as { key?: unknown }).key : undefined
   const id = typeof key === 'object' && key !== null ? (key as { id?: unknown }).id : undefined
   if (typeof id !== 'string' || !id || id.length > 200) return
-  void appDb()
-    .then(sql => sql`
+  const insert = async () => {
+    const sql = await appDb()
+    await sql`
       INSERT INTO app.message_webhook_own_sends (instance, message_id) VALUES (${instance.id}, ${id})
       ON CONFLICT DO NOTHING
-    `)
-    .catch((error: unknown) => {
-      log(`connection ${instance.id}: could not record a send as the app's own:`, error)
-    })
+    `
+  }
+  try {
+    await withDeadline(insert(), OWN_SEND_WAIT_MS, 'recording an own send')
+  }
+  catch (error) {
+    log(`connection ${instance.id}: could not record a send as the app's own:`, error)
+  }
 }
 
 /** Which of `ids` this app sent on this connection. */
@@ -981,11 +991,15 @@ async function liveReadFinding(
   }
 }
 
+/** Stored messages one wake check reads at most; a window holding more without a trigger is not confirmed. */
+const WAKE_CHECK_MAX_ROWS = 5_000
+
 /**
  * Wake mode's live read: one of the chat's stored messages since the notice's
  * first triggers it under the webhook's *current* settings — the payload only
- * said one did. The app's own sends never count. Text is inspected here and
- * dropped. Throws on a read failure (the caller retries).
+ * said one did. Pages forward through the window until one does, since replies
+ * and chatter may fill its start. The app's own sends never count. Text is
+ * inspected here and dropped. Throws on a read failure (the caller retries).
  */
 async function wakeConfirmed(
   instance: AppInstance,
@@ -994,13 +1008,27 @@ async function wakeConfirmed(
   sinceSec: number,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const rows = await readChatMessagesSince(instance, chatJid, sinceSec, signal)
-  if (rows.length === 0) return false
-  const items = rows.map(row => ({ id: row.id ?? undefined, fromMe: row.fromMe, ...textAndMentions(row) }))
-  const sql = await appDb()
-  const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
-  const sent = await ownSendsAmong(sql, instance.id, fromMeIds)
   const matchWord = wakeWordMatcher(trigger.wakeWords)
+  let after: WakeCheckCursor | undefined
+  for (let scanned = 0; scanned < WAKE_CHECK_MAX_ROWS; scanned += WAKE_CHECK_PAGE_ROWS) {
+    const rows = await readChatMessagesSince(instance, chatJid, sinceSec, after, signal)
+    if (await anyTriggers(instance, trigger, matchWord, rows, signal)) return true
+    if (rows.length < WAKE_CHECK_PAGE_ROWS) return false
+    after = rows.at(-1)!.cursor
+  }
+  return false
+}
+
+async function anyTriggers(
+  instance: AppInstance,
+  trigger: WebhookTrigger,
+  matchWord: (text: string) => boolean,
+  rows: readonly WakeCheckRow[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  const items = rows.map(row => ({ id: row.id ?? undefined, fromMe: row.fromMe, ...textAndMentions(row) }))
+  const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
+  const sent = await ownSendsAmong(await appDb(), instance.id, fromMeIds)
   const sentByApp = (i: (typeof items)[number]) => i.fromMe && i.id !== undefined && sent.has(i.id)
   // Wake words first: the own ids are another read, needed only for mentions.
   if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, undefined))) return true

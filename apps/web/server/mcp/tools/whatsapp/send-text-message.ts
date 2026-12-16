@@ -84,7 +84,7 @@ export default defineKindTool({
     // no dead-socket evidence; the ack, read back later, decides (#239).
     watchSendAck(instance, result)
     // A wake word in this reply must not wake a wake-mode webhook (message-webhooks.ts).
-    noteOwnSend(instance, result)
+    await noteOwnSend(instance, result)
     return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
   },
 })

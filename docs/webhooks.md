@@ -86,7 +86,9 @@ In **wake mode** (see "Wake mode") the check is stricter: one of the chat's
 stored messages since `since` must itself trigger the webhook under its
 current settings — contain a wake word, or mention the account — and not be
 one Automata sent. Otherwise the notice is dropped with *no triggering message
-(wake word or mention) in the chat since <time>; hint not confirmed*.
+(wake word or mention) in the chat since <time>; hint not confirmed*. The check
+reads forward from `since` until it finds one, through at most 5,000 stored
+messages.
 
 **Not re-checked:** what the message says in all mode (nothing about content
 is read or sent), whether it was deleted for everyone since, which kind of row confirmed it

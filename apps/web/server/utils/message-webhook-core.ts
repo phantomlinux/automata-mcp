@@ -56,7 +56,7 @@ const CHAT_JID_SHAPES = [
  */
 const CONTROL_TYPES = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage'])
 /** `{ message }` wrappers (Baileys normalizeMessageContent + associatedChildMessage, as WRAPPER_KEYS in chats.ts). */
-const WRAPPER_KEYS: ReadonlySet<string> = new Set([
+export const WRAPPER_KEYS: ReadonlySet<string> = new Set([
   'ephemeralMessage',
   'viewOnceMessage',
   'viewOnceMessageV2',
@@ -65,6 +65,8 @@ const WRAPPER_KEYS: ReadonlySet<string> = new Set([
   'editedMessage',
   'associatedChildMessage',
 ])
+
+export const MAX_WRAPPER_DEPTH = 4
 
 const BACKOFF_BASE_MS = 15_000
 const BACKOFF_CAP_MS = 30 * 60 * 1000
@@ -100,7 +102,7 @@ function timestampSeconds(value: unknown): number | undefined {
 const contentKeys = (message: Rec): string[] => Object.keys(message).filter(k => k !== 'messageContextInfo')
 
 /** Content inside known wrappers, `maxDepth` deep; deeper stays wrapped = an ordinary message (a spurious wake beats a lost one). */
-export function unwrapMessage(message: Rec, maxDepth = 4): Rec {
+export function unwrapMessage(message: Rec, maxDepth = MAX_WRAPPER_DEPTH): Rec {
   let current = message
   for (let depth = 0; depth < maxDepth; depth++) {
     const keys = contentKeys(current)

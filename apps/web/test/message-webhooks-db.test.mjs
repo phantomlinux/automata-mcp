@@ -822,6 +822,60 @@ dbTest('(30) wake mode delivery confirms a triggering stored message, not just a
   assert.ok(!receiver.requests[0].body.includes('MATA'), 'no content in the payload')
 })
 
+/** `count` stored rows in `jid`, one per second from `fromAgeSec` ago; `row(n)` gives each one's addMessage options. */
+async function addMessages(instance, jid, count, fromAgeSec, row) {
+  for (let n = 0; n < count; n++) await addMessage(instance, jid, { ageSec: fromAgeSec - n, ...row(n) })
+}
+
+dbTest('(30a) the triggering message is found however many others the window holds before it', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  await sql`INSERT INTO app.message_webhook_own_sends (instance, message_id)
+            SELECT ${s.instance.id}, 'SENT-' || n FROM generate_series(0, 99) n`
+  // The app's own replies naming the bot, reactions, one message stored many times over, plain talk.
+  await addMessages(s.instance, PHONE, 100, 900, n => ({ fromMe: true, id: `SENT-${n}`, message: { conversation: 'Mata here' } }))
+  await addMessages(s.instance, PHONE, 100, 800, () => ({ message: { reactionMessage: { text: 'mata' } } }))
+  await addMessages(s.instance, PHONE, 100, 700, () => ({ id: 'SAME', message: { conversation: 'copy' } }))
+  await addMessages(s.instance, PHONE, 250, 600, () => ({ ageSec: 600, message: { conversation: 'all in one second' } }))
+  await addMessage(s.instance, PHONE, { ageSec: 5, message: { extendedTextMessage: { text: 'mata, summarise' } } })
+
+  await enqueue(s.instance.name, [hint(PHONE, { text: 'mata', ageSec: 900 })])
+  await makeDue(s.token)
+  assert.equal(await mw.runMessageWebhookWorker(), 1)
+  assert.equal((await eventsOf(s.token))[0].status, 'delivered')
+})
+
+dbTest('(30b) a long window without a trigger is still dropped', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  await addMessages(s.instance, PHONE, 450, 900, () => ({ message: { conversation: 'plain' } }))
+  await enqueue(s.instance.name, [hint(PHONE, { text: 'mata', ageSec: 900 })])
+  await makeDue(s.token)
+  await mw.runMessageWebhookWorker()
+  const [row] = await eventsOf(s.token)
+  assert.equal(row.status, 'dropped')
+  assert.match(row.last_error, /no triggering message/)
+})
+
+dbTest('(30c) confirmation reads text and mentions wherever enqueue does, and never a quoted message', async () => {
+  const cases = [
+    [{ conversation: 'mata' }, 'delivered'],
+    [{ messageContextInfo: { x: 1 }, conversation: 'mata' }, 'delivered'],
+    [{ videoMessage: { caption: 'for mata', jpegThumbnail: 'AAAA' } }, 'delivered'],
+    [{ ephemeralMessage: { message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'mata' } } } } } }, 'delivered'],
+    [{ stickerMessage: { contextInfo: { mentionedJid: [OWN_PHONE] } } }, 'delivered'],
+    [{ extendedTextMessage: { text: 'ok', contextInfo: { quotedMessage: { conversation: 'mata' } } } }, 'dropped'],
+    [{ documentMessage: { caption: 'mata', fileName: 'mata.pdf' } }, 'dropped'],
+  ]
+  for (const [message, expected] of cases) {
+    const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+    await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+    await addMessage(s.instance, PHONE, { message })
+    await enqueue(s.instance.name, [hint(PHONE, { text: 'mata' })])
+    await makeDue(s.token)
+    await mw.runMessageWebhookWorker()
+    assert.equal((await eventsOf(s.token))[0].status, expected, JSON.stringify(message))
+  }
+})
+
 dbTest('(31) fromMe with a wake word counts; the app\'s own send never does', async () => {
   const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
   // The owner, from their phone.
@@ -833,16 +887,14 @@ dbTest('(31) fromMe with a wake word counts; the app\'s own send never does', as
   assert.equal((await rowOf(e.id)).status, 'delivered')
 
   // The bot's reply through send-text-message, naming itself, recorded first.
-  mw.noteOwnSend(s.instance, { key: { id: 'APP-1' } })
-  await pause(200)
+  await mw.noteOwnSend(s.instance, { key: { id: 'APP-1' } })
   assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, id: 'APP-1', text: 'Mata here: done' })]), 0,
     'known at enqueue: nothing queued')
 
   // Recorded only after enqueue: the delivery check drops it.
   await addMessage(s.instance, PHONE, { fromMe: true, id: 'APP-2', message: { conversation: 'Mata again' }, ageSec: 1 })
   assert.equal(await enqueue(s.instance.name, [hint(PHONE, { fromMe: true, id: 'APP-2', text: 'Mata again', ageSec: 1 })]), 1)
-  mw.noteOwnSend(s.instance, { key: { id: 'APP-2' } })
-  await pause(200)
+  await mw.noteOwnSend(s.instance, { key: { id: 'APP-2' } })
   await makeDue(s.token)
   ;[e] = await mw.claimMessageWebhookEvents(10)
   // OWNER-1 is older than this notice's since, so only APP-2 is read.
@@ -1115,6 +1167,22 @@ dbTest('(36b) a revoke or expiry that lands before the rotation wins: 422, token
     assert.equal(after.token_hash, s.token.token_hash)
     assert.equal(await storedSigningSecret(s.token), s.signingSecret)
   }
+})
+
+dbTest('(31a) noteOwnSend: recorded once awaited; a database that can\'t take it never fails the send', async () => {
+  const s = await setup()
+  shim.override.appDb = async () => { await pause(150); return sql }
+  await mw.noteOwnSend(s.instance, { key: { id: 'NOW' } })
+  delete shim.override.appDb
+  const rows = await sql`SELECT 1 FROM app.message_webhook_own_sends WHERE instance = ${s.instance.id} AND message_id = 'NOW'`
+  assert.equal(rows.length, 1)
+  await mw.noteOwnSend(s.instance, undefined)
+  shim.override.appDb = async () => { throw new Error('database down') }
+  await mw.noteOwnSend(s.instance, { key: { id: 'LATER' } })
+  shim.override.appDb = () => new Promise(() => {})
+  const started = Date.now()
+  await mw.noteOwnSend(s.instance, { key: { id: 'STUCK' } })
+  assert.ok(Date.now() - started < 4_000, 'bounded')
 })
 
 dbTest('(37) prune removes the app\'s own-send ids after two days', async () => {
