@@ -163,10 +163,16 @@ const approveExpiry = ref<ExpiryChoice>('90d')
 const { busy: creating, run: runCreate } = useApiAction()
 const { busy: saving, run: runSave } = useApiAction()
 const { run: runRevoke } = useApiAction()
-const { run: runRotate } = useApiAction()
 
-/** Which token is mid-rotate, so only that row's button is disabled. */
-const rotating = ref<string | null>(null)
+const { busy: rotating, run: runRotate } = useApiAction()
+
+/**
+ * One new secret at a time, across the whole list and the create dialog: each
+ * is in one answer only and they share the reveal dialogs, so a second would
+ * replace one nobody has copied yet. Held until what was minted is dismissed.
+ */
+const minting = computed(() =>
+  rotating.value || creating.value || Boolean(revealed.value) || Boolean(revealedWebhookSecret.value))
 
 /**
  * Who a manager may issue a token to.
@@ -293,6 +299,7 @@ async function request() {
 }
 
 async function create() {
+  if (minting.value) return
   const scope = scopeForSubmit(newScope.value, catalogueTools.value)
 
   const result = await runCreate(
@@ -360,13 +367,13 @@ async function revoke(id: string) {
  * refetch — the same rule as minting.
  */
 async function rotate(token: TokenRow) {
-  rotating.value = token.id
+  // The confirmation may have been open since before another one started.
+  if (minting.value) return
   const result = await runRotate(
     () => $fetch<{ token: string, webhookSecretRotated?: boolean, webhookSigningSecret?: string }>(
       `/api/tokens/${token.id}/rotate`, { method: 'POST' }),
     { failure: 'Could not issue a new secret' },
   )
-  rotating.value = null
   if (!result) return
 
   revealed.value = result.token
@@ -575,7 +582,7 @@ function statusOf(token: TokenRow) {
                   <Button
                     v-if="awaitsSecret(token) && token.assignedTo.id === user?.id"
                     size="sm"
-                    :disabled="rotating === token.id"
+                    :disabled="minting"
                     @click="rotate(token)"
                   >
                     Get token
@@ -611,7 +618,7 @@ function statusOf(token: TokenRow) {
                   </Button>
                   <AlertDialog v-if="!token.expired && !awaitsSecret(token)">
                     <AlertDialogTrigger as-child>
-                      <Button variant="ghost" size="sm" :disabled="rotating === token.id">
+                      <Button variant="ghost" size="sm" :disabled="minting">
                         New secret
                       </Button>
                     </AlertDialogTrigger>
@@ -753,7 +760,7 @@ function statusOf(token: TokenRow) {
           <Button variant="ghost" @click="createOpen = false">
             Cancel
           </Button>
-          <Button v-if="canManage" :disabled="creating" @click="create">
+          <Button v-if="canManage" :disabled="minting" @click="create">
             {{ creating ? 'Creating…' : 'Create token' }}
           </Button>
           <Button v-else :disabled="creating" @click="request">
