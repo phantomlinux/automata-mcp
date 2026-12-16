@@ -296,3 +296,19 @@ test('minimum interval: whole seconds, 10 (= coalescing window) to 86400', () =>
   for (const bad of [9, 0, -1, 86_401, 10.5, '900', null, Number.NaN]) assert.equal(validMinInterval(bad), false, String(bad))
   assert.equal(MAX_MIN_INTERVAL_SECONDS, 86_400)
 })
+
+// ── unpaired surrogates (half an emoji, cut by a client) ────────────────────
+
+test('an unpaired surrogate in a message neither throws nor hides a wake word', () => {
+  const m = wakeWordMatcher(['mata'])
+  assert.equal(m('hello \uD800'), false)
+  assert.equal(m('\uDC00'), false)
+  assert.equal(m('mata, look \uD83D'), true)
+})
+
+test('a wake word with an unpaired surrogate is a validation problem', () => {
+  for (const word of ['\uD800', 'mata\uD83D', '\uDE00bot']) {
+    assert.match(validateWakeWords(['ok', word]).problem ?? '', /not valid text/, JSON.stringify(word))
+  }
+  assert.deepEqual(validateWakeWords(['mata😀']), { words: ['mata😀'] }, 'a whole emoji is fine')
+})

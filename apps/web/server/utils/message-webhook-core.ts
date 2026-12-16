@@ -383,6 +383,8 @@ export function validateWakeWords(list: readonly unknown[]): { words: string[] }
   const seen = new Set<string>()
   for (const raw of list) {
     if (typeof raw !== 'string') return { problem: 'each wake word must be text.' }
+    // An unpaired surrogate (half an emoji): Postgres refuses it in jsonb.
+    if (!raw.isWellFormed()) return { problem: 'a wake word is not valid text (it holds half of a character).' }
     const word = raw.normalize('NFC').trim()
     if (!word) continue
     const length = [...word].length

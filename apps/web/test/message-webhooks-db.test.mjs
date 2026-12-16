@@ -782,6 +782,17 @@ dbTest('(28) settings: switching to wake fills ["mata"]; [] stays empty; neither
   assert.deepEqual(webhook.wakeWords, ['mata'], 'words kept for a later switch back')
 })
 
+dbTest('(28a) a wake word with an unpaired surrogate: 422, not a database error', async () => {
+  const s = await setup()
+  await rejectsWith(mw.upsertMessageWebhook(s.token, { url: receiver.url, triggerMode: 'wake', wakeWords: ['mata\uD83D'] }, s.user.id), 422, /Wake words/)
+})
+
+dbTest('(28b) a message with an unpaired surrogate does not hold back the other chats in its upsert', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  assert.equal(await enqueue(s.instance.name, [hint(PHONE, { text: 'broken \uD83D' }), hint(GROUP, { text: 'mata?' })]), 1)
+  assert.deepEqual((await eventsOf(s.token)).map(r => r.chat_jid), [GROUP])
+})
+
 dbTest('(29) wake mode: non-matching messages queue nothing; count = triggering messages', async () => {
   const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
   assert.equal(await enqueue(s.instance.name, [hint(PHONE, { text: 'hello' }), hint(PHONE, { text: 'automata rocks' })]), 0)
