@@ -351,7 +351,8 @@ toward a notice only if:
   a message that may mention the account is queued anyway and decided just
   before delivery, so a slow database doesn't lose the mention; one that turns
   out to mention somebody else is dropped there (it may be in `count` if the
-  same notice also covers a message that does count).
+  same notice also covers a message that does count). If the ids still can't be
+  read then, the notice is retried like a failed delivery (see "Pacing").
 
 Your own messages (sent from your phone or WhatsApp Web) count when they
 contain a wake word — so you can wake the bot yourself — but never by

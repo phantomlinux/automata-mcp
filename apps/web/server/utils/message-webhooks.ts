@@ -524,20 +524,20 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
 // ── the account's own ids and sends (wake mode) ────────────────────────────
 
 /** How long the account's own ids are kept per connection; a re-pair to another number shows within this. */
-const OWN_JIDS_TTL_MS = 10 * 60_000
+const OWN_IDS_TTL_MS = 10 * 60_000
 /** Kept shorter while they are incomplete (a read failed or timed out, or not paired yet). */
-const OWN_JIDS_RETRY_MS = 60_000
+const OWN_IDS_RETRY_MS = 60_000
 /** Enqueue waits this long for the own ids; past it a message with mentions is queued undecided. */
-const OWN_JIDS_ENQUEUE_WAIT_MS = 1_500
+const OWN_IDS_ENQUEUE_WAIT_MS = 1_500
 /** Postgres `query_canceled`: the statement timeout, unless our own signal cancelled it. */
 const STATEMENT_TIMEOUT_CODE = '57014'
 const LID_SHAPE = /^\d+(:\d+)?@lid$/
 const PHONE_SHAPE = /^\d+(:\d+)?@s\.whatsapp\.net$/
 
 /**
- * `retry`: whether a delivery should look again rather than use an incomplete
- * answer. False once the LID probe ran into its own timeout: such an account's
- * would each time, so mentions by LID don't match until the entry expires.
+ * `retry`: whether a delivery should look again at once rather than take an
+ * incomplete answer. False once the LID probe ran into its own timeout: on such
+ * an account it may each time, so it runs once per entry, not once per notice.
  */
 interface CachedOwnIds extends OwnIds {
   retry: boolean
@@ -555,7 +555,7 @@ const ownIdsCache = new Map<string, CachedOwnIds>()
 const ownIdsLookups = new Map<string, OwnIdsLookup>()
 
 /** For tests: forget every connection's own ids. */
-export function forgetOwnJidsForTests(): void {
+export function forgetOwnIdsForTests(): void {
   ownIdsCache.clear()
 }
 
@@ -572,7 +572,8 @@ function cachedOwnIds(instanceId: string): CachedOwnIds | undefined {
  *
  * `incompleteOk` (enqueue) takes a cached answer still missing an id, the
  * phone JID alone while the LID is being read; without it (delivery) that
- * answer is looked up again. Throws on a failed read or when `signal` aborts.
+ * answer is looked up again, except right after a timeout. Throws on a failed
+ * read or when `signal` aborts.
  */
 async function ownAccountIds(
   instance: AppInstance,
@@ -612,7 +613,7 @@ async function readOwnIds(instance: AppInstance, signal: AbortSignal): Promise<O
     // An abandoned read finishing late must not replace a newer answer.
     if (!signal.aborted || !cachedOwnIds(instance.id)) {
       ownIdsCache.set(instance.id, {
-        jids: new Set(jids), ...state, until: Date.now() + (state.complete ? OWN_JIDS_TTL_MS : OWN_JIDS_RETRY_MS),
+        jids: new Set(jids), ...state, until: Date.now() + (state.complete ? OWN_IDS_TTL_MS : OWN_IDS_RETRY_MS),
       })
     }
     return { jids, complete: state.complete }
@@ -625,7 +626,8 @@ async function readOwnIds(instance: AppInstance, signal: AbortSignal): Promise<O
   // Known from here on, however the LID reads go.
   keep({ complete: false, retry: true })
 
-  const linked = (await lidLinks(instance)).lidOf.get(phone)
+  const links = await lidLinks(instance)
+  const linked = links.lidOf.get(phone)
   if (linked) jids.add(bareJid(linked))
   try {
     const lid = await readOwnLid(instance, signal)
@@ -634,9 +636,11 @@ async function readOwnIds(instance: AppInstance, signal: AbortSignal): Promise<O
   catch (error) {
     const timedOut = !signal.aborted && (error as { code?: unknown } | undefined)?.code === STATEMENT_TIMEOUT_CODE
     if (!timedOut) throw error
-    log(`connection ${instance.id}: the account's own LID was not found in time (mentions by LID won't wake for now)`)
+    log(`connection ${instance.id}: the account's own LID was not found in time (mentions by LID wait for a retry)`)
     return keep({ complete: false, retry: false })
   }
+  // No LID on its own rows and the links unread: still open, not "has none".
+  if (jids.size === 1 && !links.available) return keep({ complete: false, retry: true })
   return keep({ complete: true, retry: false })
 }
 
@@ -663,8 +667,8 @@ export async function noteOwnSend(instance: AppInstance, result: unknown): Promi
   try {
     await withDeadline(insert(), OWN_SEND_WAIT_MS, 'recording an own send')
   }
-  catch (error) {
-    log(`connection ${instance.id}: could not record a send as the app's own:`, error)
+  catch {
+    log(`connection ${instance.id}: could not record a send as the app's own (app database slow or unavailable)`)
   }
 }
 
@@ -736,7 +740,7 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
     const anyMentionNeed = targets.some(t => needsOwnJids(triggerOf(t), items))
     if (instance && anyMentionNeed) {
       // Late or failed: what was learned so far (the phone JID, usually).
-      own.ids = await ownAccountIds(instance, AbortSignal.timeout(OWN_JIDS_ENQUEUE_WAIT_MS), { incompleteOk: true })
+      own.ids = await ownAccountIds(instance, AbortSignal.timeout(OWN_IDS_ENQUEUE_WAIT_MS), { incompleteOk: true })
         .catch(() => cachedOwnIds(instanceId))
     }
     const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
@@ -999,7 +1003,8 @@ const WAKE_CHECK_MAX_ROWS = 5_000
  * first triggers it under the webhook's *current* settings — the payload only
  * said one did. Pages forward through the window until one does, since replies
  * and chatter may fill its start. The app's own sends never count. Text is
- * inspected here and dropped. Throws on a read failure (the caller retries).
+ * inspected here and dropped. Throws on a read failure, and when a mention is
+ * still undecided because the account's ids are (the caller retries both).
  */
 async function wakeConfirmed(
   instance: AppInstance,
@@ -1010,31 +1015,36 @@ async function wakeConfirmed(
 ): Promise<boolean> {
   const matchWord = wakeWordMatcher(trigger.wakeWords)
   let after: WakeCheckCursor | undefined
+  let undecided = false
   for (let scanned = 0; scanned < WAKE_CHECK_MAX_ROWS; scanned += WAKE_CHECK_PAGE_ROWS) {
     const rows = await readChatMessagesSince(instance, chatJid, sinceSec, after, signal)
-    if (await anyTriggers(instance, trigger, matchWord, rows, signal)) return true
-    if (rows.length < WAKE_CHECK_PAGE_ROWS) return false
+    const verdict = await triggersAmong(instance, trigger, matchWord, rows, signal)
+    if (verdict === 'yes') return true
+    if (verdict === 'undecided') undecided = true
+    if (rows.length < WAKE_CHECK_PAGE_ROWS) break
     after = rows.at(-1)!.cursor
   }
+  if (undecided) throw new Error('the account\'s own ids are not known yet')
   return false
 }
 
-async function anyTriggers(
+async function triggersAmong(
   instance: AppInstance,
   trigger: WebhookTrigger,
   matchWord: (text: string) => boolean,
   rows: readonly WakeCheckRow[],
   signal: AbortSignal,
-): Promise<boolean> {
+): Promise<'yes' | 'no' | 'undecided'> {
   const items = rows.map(row => ({ id: row.id ?? undefined, fromMe: row.fromMe, ...textAndMentions(row) }))
   const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
   const sent = await ownSendsAmong(await appDb(), instance.id, fromMeIds)
   const sentByApp = (i: (typeof items)[number]) => i.fromMe && i.id !== undefined && sent.has(i.id)
   // Wake words first: the own ids are another read, needed only for mentions.
-  if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, undefined))) return true
-  if (!needsOwnJids(trigger, items)) return false
-  const { jids } = await ownAccountIds(instance, signal)
-  return items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, jids))
+  if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, undefined))) return 'yes'
+  if (!needsOwnJids(trigger, items)) return 'no'
+  const own = await ownAccountIds(instance, signal)
+  if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, own.jids))) return 'yes'
+  return items.some(i => mentionUndecided(i, trigger, own)) ? 'undecided' : 'no'
 }
 
 type PostOutcome =

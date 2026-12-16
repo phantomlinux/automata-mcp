@@ -938,7 +938,7 @@ dbTest('(31) fromMe with a wake word counts; the app\'s own send never does', as
 
 dbTest('(32) mentions of the account by LID (from its own group rows) or phone wake; others and fromMe do not', async () => {
   const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
-  mw.forgetOwnJidsForTests()
+  mw.forgetOwnIdsForTests()
   await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
   // The account once posted in a LID group: its LID is that row's participant.
   await addMessage(s.instance, GROUP, { fromMe: true, participant: '111111111111111:3@lid', message: { conversation: 'hi' }, ageSec: 3600 })
@@ -1062,6 +1062,64 @@ dbTest('(32e) readOwnLid stops at its caller\'s signal', async () => {
     assert.ok(Date.now() - started < 1_500, 'well before its own 3 s timeout')
     assert.equal(await waitingMessageReads(), 0)
   })
+})
+
+/**
+ * Run `work` while only the own-LID lookup is slow: `"Message"` is a view whose
+ * `fromMe` group rows take 4 s, past the lookup's own 3 s timeout.
+ */
+async function whileOwnLidIsSlow(work) {
+  await sql.unsafe(`
+    CREATE FUNCTION public.slow_own(k jsonb) RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
+      BEGIN IF current_query() LIKE '%AS lid%' THEN PERFORM pg_sleep(4); END IF; RETURN k; END $$;
+    ALTER TABLE public."Message" RENAME TO "MessageRows";
+    CREATE VIEW public."Message" AS
+      SELECT id, "instanceId", public.slow_own(key) AS key, "messageTimestamp", message, "contextInfo" FROM public."MessageRows"`)
+  try {
+    return await work()
+  }
+  finally {
+    await sql.unsafe(`
+      DROP VIEW public."Message";
+      DROP FUNCTION public.slow_own(jsonb);
+      ALTER TABLE public."MessageRows" RENAME TO "Message"`)
+  }
+}
+
+dbTest('(32f) the own LID can\'t be read in time at delivery: the mention is retried, not dropped', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'] } })
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  await addMessage(s.instance, GROUP, { fromMe: true, participant: OWN_LID, message: { conversation: 'hi' }, ageSec: 3600 })
+  await addMessage(s.instance, GROUP, { message: { conversation: '@111 look' }, contextInfo: { mentionedJid: [OWN_LID] }, participant: OTHER_LID })
+  // Another chat whose undecided mention is followed by a wake word: nothing to wait for.
+  await addMessage(s.instance, PHONE, { ageSec: 5, message: { conversation: '@222' }, contextInfo: { mentionedJid: [OTHER_LID] } })
+  await addMessage(s.instance, PHONE, { ageSec: 4, message: { conversation: 'mata' } })
+  const inChat = async jid => (await eventsOf(s.token)).find(r => r.chat_jid === jid)
+
+  await whileOwnLidIsSlow(async () => {
+    await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] }), hint(PHONE, { mentioned: [OTHER_LID] })])
+    await makeDue(s.token)
+    await mw.runMessageWebhookWorker()
+    assert.equal((await inChat(GROUP)).status, 'pending', 'waits for a retry')
+    assert.equal((await inChat(PHONE)).status, 'delivered')
+  })
+  // The timed-out lookup isn't repeated for a minute; a retry before then waits again.
+  mw.forgetOwnIdsForTests()
+  await makeDue(s.token)
+  await mw.runMessageWebhookWorker()
+  assert.equal((await inChat(GROUP)).status, 'delivered')
+})
+
+dbTest('(32g) LID links that could not be read leave the own ids open, not settled', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  await addMessage(s.instance, GROUP, { message: { conversation: '@111' }, contextInfo: { mentionedJid: [OWN_LID] }, participant: OTHER_LID })
+  shim.links.current = { ...shim.NO_LINKS, available: false }
+  assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 1)
+  shim.links.current = { ...shim.NO_LINKS, lidOf: new Map([[OWN_PHONE, OWN_LID]]) }
+  await makeDue(s.token)
+  await mw.runMessageWebhookWorker()
+  assert.equal((await eventsOf(s.token))[0].status, 'delivered')
 })
 
 dbTest('(33) minimum interval across two workers: later triggers fold into one notice at the interval end, new id', async () => {

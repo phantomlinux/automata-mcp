@@ -593,17 +593,22 @@ export async function hasInboundSince(
           AND (m.key->>'fromMe') IS DISTINCT FROM 'true'
       ) AS found
     `
-    if (signal.aborted) statement.cancel()
-    const onAbort = () => statement.cancel()
-    signal.addEventListener('abort', onAbort, { once: true })
-    try {
-      return await statement
-    }
-    finally {
-      signal.removeEventListener('abort', onAbort)
-    }
+    return await cancelledOn(statement, signal)
   }))
   return row?.found === true
+}
+
+/** Run `statement`, cancelling it in Postgres when `signal` aborts: the caller has stopped waiting. */
+async function cancelledOn<T>(statement: PromiseLike<T> & { cancel(): void }, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) statement.cancel()
+  const onAbort = () => statement.cancel()
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    return await statement
+  }
+  finally {
+    signal.removeEventListener('abort', onAbort)
+  }
 }
 
 /** Rows per page of `readChatMessagesSince`. */
@@ -665,7 +670,9 @@ export async function readChatMessagesSince(
           AND m.key->>'remoteJid' = ${jid}
           AND m."messageTimestamp" >= ${from.at}
           AND (m."messageTimestamp", ${ord}) > (${from.at}, ${from.key})
-          AND (m.message ?| '{reactionMessage,protocolMessage}') IS NOT TRUE
+          -- Rows that are nothing but a control record; one carrying other content is the caller's to judge.
+          AND (m.message ?| '{reactionMessage,protocolMessage}'
+            AND m.message - '{messageContextInfo,reactionMessage,protocolMessage}'::text[] = '{}'::jsonb) IS NOT TRUE
         ORDER BY m."messageTimestamp", ${ord}
         LIMIT ${WAKE_CHECK_PAGE_ROWS}
       )
@@ -697,15 +704,7 @@ export async function readChatMessagesSince(
       ) content ON true
       ORDER BY p.at, p.ord
     `
-    if (signal.aborted) statement.cancel()
-    const onAbort = () => statement.cancel()
-    signal.addEventListener('abort', onAbort, { once: true })
-    try {
-      return await statement
-    }
-    finally {
-      signal.removeEventListener('abort', onAbort)
-    }
+    return await cancelledOn(statement, signal)
   }))
 }
 
@@ -740,15 +739,7 @@ export async function readOwnLid(instance: AppInstance, signal: AbortSignal): Pr
       ORDER BY m."messageTimestamp" DESC
       LIMIT 1
     `
-    if (signal.aborted) statement.cancel()
-    const onAbort = () => statement.cancel()
-    signal.addEventListener('abort', onAbort, { once: true })
-    try {
-      return await statement
-    }
-    finally {
-      signal.removeEventListener('abort', onAbort)
-    }
+    return await cancelledOn(statement, signal)
   }))
   return row?.lid ?? undefined
 }

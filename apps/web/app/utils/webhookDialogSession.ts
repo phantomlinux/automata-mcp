@@ -36,10 +36,15 @@ export function createWebhookDialogSession() {
     isCurrent,
     /** Whether to apply a save's answer to the dialog. If not, its secret is kept. */
     settle(sent: DialogOpening, signingSecret?: string): boolean {
-      if (isCurrent(sent)) return true
+      if (isCurrent(sent)) {
+        // Newer than anything kept, which no longer signs.
+        if (signingSecret) keptSecrets.delete(sent.tokenId!)
+        return true
+      }
       if (sent.tokenId !== undefined && signingSecret) keptSecrets.set(sent.tokenId, signingSecret)
       return false
     },
+    /** The webhook was removed, or re-keyed elsewhere: a kept secret is void. */
     forget(tokenId: string): void {
       keptSecrets.delete(tokenId)
     },

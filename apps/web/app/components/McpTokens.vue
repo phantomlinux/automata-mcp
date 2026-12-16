@@ -197,6 +197,7 @@ const clientsOf = ref<TokenRow | null>(null)
 const callsOf = ref<TokenRow | null>(null)
 /** Whose message webhook is open. WhatsApp only; see TokenWebhookDialog. */
 const webhookOf = ref<TokenRow | null>(null)
+const webhookDialog = useTemplateRef<{ forgetSecret: (tokenId: string) => void }>('webhookDialog')
 
 /** The line under a token's name: its clients by name, newest session first. */
 function clientSummary(token: TokenRow) {
@@ -379,6 +380,7 @@ async function rotate(token: TokenRow) {
   revealed.value = result.token
   revealedScope.value = token.scope
   // The token's webhook was re-keyed with it (docs/webhooks.md "Token rotation").
+  if (result.webhookSecretRotated) webhookDialog.value?.forgetSecret(token.id)
   if (result.webhookSigningSecret) revealedWebhookSecret.value = result.webhookSigningSecret
   else if (result.webhookSecretRotated) {
     toast.info('This token\'s webhook got a new signing secret too. Ask whoever manages the connection to give your receiver the new one.')
@@ -855,6 +857,7 @@ function statusOf(token: TokenRow) {
 
     <TokenWebhookDialog
       v-if="kind === 'whatsapp'"
+      ref="webhookDialog"
       :open="Boolean(webhookOf)"
       :token-id="webhookOf?.id"
       :label="webhookOf?.label"

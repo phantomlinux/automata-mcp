@@ -249,6 +249,9 @@ function statusVariant(status: DeliveryView['status']) {
   }
 }
 
+/** Rotating the token re-keyed its webhook, so a secret kept here is void. */
+defineExpose({ forgetSecret: (tokenId: string) => session.forget(tokenId) })
+
 function close() {
   emit('update:open', false)
 }
@@ -268,6 +271,19 @@ function close() {
       </DialogHeader>
 
       <div class="min-h-0 flex-1 space-y-6 overflow-y-auto">
+        <!-- Shown once, from the answer that minted it: also while the
+             settings load, or fail to. -->
+        <div v-if="signingSecret" class="space-y-2 rounded-md border p-4">
+          <p class="text-sm font-medium">
+            Signing secret
+          </p>
+          <CopyableSnippet :value="signingSecret" aria-label="Copy signing secret" wrap />
+          <p class="text-xs text-muted-foreground">
+            Shown only now. Your receiver uses it to check the
+            <code>webhook-signature</code> header; if you lose it, issue a new one.
+          </p>
+        </div>
+
         <p v-if="failed" class="text-sm text-destructive">
           Could not load the webhook. Try again in a moment.
         </p>
@@ -284,18 +300,6 @@ function close() {
               </p>
             </template>
           </NoticeCard>
-
-          <!-- Shown once, from the answer that minted it. -->
-          <div v-if="signingSecret" class="space-y-2 rounded-md border p-4">
-            <p class="text-sm font-medium">
-              Signing secret
-            </p>
-            <CopyableSnippet :value="signingSecret" aria-label="Copy signing secret" wrap />
-            <p class="text-xs text-muted-foreground">
-              Shown only now. Your receiver uses it to check the
-              <code>webhook-signature</code> header; if you lose it, issue a new one.
-            </p>
-          </div>
 
           <!-- Managers edit. -->
           <div v-if="canManage" class="space-y-4">

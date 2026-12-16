@@ -57,3 +57,15 @@ test('a removed webhook\'s kept secret is forgotten', () => {
   session.forget('token-a')
   assert.equal(session.open('token-a'), undefined)
 })
+
+test('a newer secret shown in the dialog replaces the one kept from an older answer', () => {
+  const session = createWebhookDialogSession()
+  session.open('token-a')
+  const sent = session.opening()
+  session.close()
+  session.open('token-a')
+  session.settle(sent, 'whsec_old')
+  assert.equal(session.settle(session.opening(), 'whsec_new'), true)
+  session.close()
+  assert.equal(session.open('token-a'), undefined, 'the old one no longer signs anything')
+})
