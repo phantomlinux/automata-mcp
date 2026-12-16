@@ -354,6 +354,27 @@ export function needsOwnJids(trigger: WebhookTrigger, items: readonly Pick<Messa
   return trigger.mode === 'wake' && trigger.mentionsMe && items.some(i => !i.fromMe && i.mentioned.length > 0)
 }
 
+/** The account's own ids (bare) as far as they are known. */
+export interface OwnIds {
+  jids: ReadonlySet<string>
+  /** False while the number or the LID is still to be read: a mention matching none of `jids` may yet be the account's. */
+  complete: boolean
+}
+
+/**
+ * Whether a message's mentions can't be ruled out as the account's with what
+ * is known so far. Enqueue keeps such a message and delivery decides, since a
+ * hint not queued is lost for good. With the number known, only a LID is open.
+ */
+export function mentionUndecided(
+  item: Pick<MessageItem, 'fromMe' | 'mentioned'>,
+  trigger: WebhookTrigger,
+  own: OwnIds | undefined,
+): boolean {
+  if (!needsOwnJids(trigger, [item]) || own?.complete) return false
+  return !own || own.jids.size === 0 || item.mentioned.some(jid => jid.endsWith('@lid'))
+}
+
 /** Wake words as stored: trimmed, NFC, de-duplicated case-insensitively. Returns a problem or the list. */
 export function validateWakeWords(list: readonly unknown[]): { words: string[] } | { problem: string } {
   const words: string[] = []

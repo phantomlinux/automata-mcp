@@ -673,15 +673,17 @@ const OWN_LID_TIMEOUT_MS = 3_000
  * either-field rule as `senderOf`) — or
  * `undefined` when none is found (or found in time). For wake mode's
  * "mentions me": in LID groups a mention names the LID, not the number.
+ * Cancelled on `signal`: it holds the account's slot on the shared pool.
  * Raw driver errors.
  */
-export async function readOwnLid(instance: AppInstance): Promise<string | undefined> {
+export async function readOwnLid(instance: AppInstance, signal: AbortSignal): Promise<string | undefined> {
   const { query } = await evolutionDbFor(instance)
   const instanceId = await resolveEvolutionInstanceId(instance)
+  signal.throwIfAborted()
 
   const [row] = await query(sql => sql.begin('read only', async (tx) => {
     await tx`SELECT set_config('statement_timeout', ${String(OWN_LID_TIMEOUT_MS)}, true)`
-    return await tx<Array<{ lid: string | null }>>`
+    const statement = tx<Array<{ lid: string | null }>>`
       SELECT CASE WHEN m.key->>'participant' LIKE '%@lid'
                   THEN m.key->>'participant' ELSE m.key->>'participantAlt' END AS lid
       FROM "Message" m
@@ -692,6 +694,15 @@ export async function readOwnLid(instance: AppInstance): Promise<string | undefi
       ORDER BY m."messageTimestamp" DESC
       LIMIT 1
     `
+    if (signal.aborted) statement.cancel()
+    const onAbort = () => statement.cancel()
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await statement
+    }
+    finally {
+      signal.removeEventListener('abort', onAbort)
+    }
   }))
   return row?.lid ?? undefined
 }

@@ -31,9 +31,11 @@ import {
   type MessageHint,
   type MessageItem,
   messageTriggers,
+  mentionUndecided,
   mintSigningSecret,
   needsOwnJids,
   networkErrorText,
+  type OwnIds,
   requestBuildErrorText,
   retryDelayMs,
   retryOnDeadlock,
@@ -523,67 +525,119 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
 
 /** How long the account's own ids are kept per connection; a re-pair to another number shows within this. */
 const OWN_JIDS_TTL_MS = 10 * 60_000
-/** Kept shorter when the read failed or found no number (not paired yet). */
+/** Kept shorter while they are incomplete (a read failed or timed out, or not paired yet). */
 const OWN_JIDS_RETRY_MS = 60_000
-/** Enqueue waits this long for the own ids; past it mentions don't match this time (the read still lands in the cache). */
+/** Enqueue waits this long for the own ids; past it a message with mentions is queued undecided. */
 const OWN_JIDS_ENQUEUE_WAIT_MS = 1_500
+/** Postgres `query_canceled`: the statement timeout, unless our own signal cancelled it. */
+const STATEMENT_TIMEOUT_CODE = '57014'
 const LID_SHAPE = /^\d+(:\d+)?@lid$/
 const PHONE_SHAPE = /^\d+(:\d+)?@s\.whatsapp\.net$/
-const ownJidsCache = new Map<string, { jids: ReadonlySet<string>, until: number }>()
-const ownJidsInFlight = new Map<string, Promise<ReadonlySet<string>>>()
+
+/**
+ * `retry`: whether a delivery should look again rather than use an incomplete
+ * answer. False once the LID probe ran into its own timeout: such an account's
+ * would each time, so mentions by LID don't match until the entry expires.
+ */
+interface CachedOwnIds extends OwnIds {
+  retry: boolean
+  until: number
+}
+
+/** One read shared by every caller waiting for it; cancelled when the last one gives up. */
+interface OwnIdsLookup {
+  result: Promise<OwnIds>
+  waiting: number
+  abandon: AbortController
+}
+
+const ownIdsCache = new Map<string, CachedOwnIds>()
+const ownIdsLookups = new Map<string, OwnIdsLookup>()
 
 /** For tests: forget every connection's own ids. */
 export function forgetOwnJidsForTests(): void {
-  ownJidsCache.clear()
+  ownIdsCache.clear()
+}
+
+function cachedOwnIds(instanceId: string): CachedOwnIds | undefined {
+  const cached = ownIdsCache.get(instanceId)
+  return cached && cached.until > Date.now() ? cached : undefined
 }
 
 /**
  * The ids a mention of this account can carry, bare: its phone JID (Evolution's
  * `ownerJid`) and its LID — from the message DB's LID links, or from the
- * newest message it sent into a LID-addressed group. Needs the message DB (the
- * wake check needs it anyway). Throws when `ownerJid` can't be read; a LID not
- * found leaves only the phone JID (mentions by LID then don't match).
+ * newest message it sent into a group that stored it. Needs the message DB (the
+ * wake check needs it anyway).
+ *
+ * `incompleteOk` (enqueue) takes a cached answer still missing an id, the
+ * phone JID alone while the LID is being read; without it (delivery) that
+ * answer is looked up again. Throws on a failed read or when `signal` aborts.
  */
-async function ownAccountJids(instance: AppInstance): Promise<ReadonlySet<string>> {
-  const cached = ownJidsCache.get(instance.id)
-  if (cached && cached.until > Date.now()) return cached.jids
-  const running = ownJidsInFlight.get(instance.id)
-  if (running) return await running
+async function ownAccountIds(
+  instance: AppInstance,
+  signal: AbortSignal,
+  opts: { incompleteOk?: boolean } = {},
+): Promise<OwnIds> {
+  const cached = cachedOwnIds(instance.id)
+  if (cached && (opts.incompleteOk || !cached.retry)) return cached
 
-  const read = (async () => {
-    const jids = new Set<string>()
-    if (!canReadMessages(instance)) return jids
-    try {
-      const owner = (await readInstanceRecord(instance))?.ownerJid
-      if (owner && PHONE_SHAPE.test(owner)) {
-        const phone = bareJid(owner)
-        jids.add(phone)
-        const linked = (await lidLinks(instance)).lidOf.get(phone)
-        if (linked) jids.add(bareJid(linked))
-      }
-      if (jids.size > 0) {
-        const lid = await readOwnLid(instance).catch((error: unknown) => {
-          log(`connection ${instance.id}: could not read the account's own LID (mentions by LID won't wake):`,
-            error instanceof Error ? error.message : 'unknown error')
-          return undefined
-        })
-        if (lid && LID_SHAPE.test(lid)) jids.add(bareJid(lid))
-      }
-      ownJidsCache.set(instance.id, { jids, until: Date.now() + (jids.size ? OWN_JIDS_TTL_MS : OWN_JIDS_RETRY_MS) })
-      return jids
-    }
-    catch (error) {
-      ownJidsCache.set(instance.id, { jids, until: Date.now() + OWN_JIDS_RETRY_MS })
-      throw error
-    }
-  })()
-  ownJidsInFlight.set(instance.id, read)
+  let lookup = ownIdsLookups.get(instance.id)
+  if (!lookup) {
+    const abandon = new AbortController()
+    lookup = { result: readOwnIds(instance, abandon.signal), waiting: 0, abandon }
+    lookup.result.catch(() => {})
+    ownIdsLookups.set(instance.id, lookup)
+  }
+  lookup.waiting += 1
   try {
-    return await read
+    return await abortable(lookup.result, signal)
   }
   finally {
-    ownJidsInFlight.delete(instance.id)
+    lookup.waiting -= 1
+    if (lookup.waiting === 0) {
+      // Settled, or nobody left to read it for; a later caller starts afresh.
+      if (ownIdsLookups.get(instance.id) === lookup) ownIdsLookups.delete(instance.id)
+      lookup.abandon.abort()
+    }
   }
+}
+
+async function readOwnIds(instance: AppInstance, signal: AbortSignal): Promise<OwnIds> {
+  // Nothing to read, and nothing a delivery could confirm either.
+  if (!canReadMessages(instance)) return { jids: new Set(), complete: true }
+
+  const jids = new Set<string>()
+  const keep = (state: { complete: boolean, retry: boolean }): OwnIds => {
+    // An abandoned read finishing late must not replace a newer answer.
+    if (!signal.aborted || !cachedOwnIds(instance.id)) {
+      ownIdsCache.set(instance.id, {
+        jids: new Set(jids), ...state, until: Date.now() + (state.complete ? OWN_JIDS_TTL_MS : OWN_JIDS_RETRY_MS),
+      })
+    }
+    return { jids, complete: state.complete }
+  }
+
+  const owner = (await readInstanceRecord(instance))?.ownerJid
+  if (!owner || !PHONE_SHAPE.test(owner)) return keep({ complete: false, retry: true })
+  const phone = bareJid(owner)
+  jids.add(phone)
+  // Known from here on, however the LID reads go.
+  keep({ complete: false, retry: true })
+
+  const linked = (await lidLinks(instance)).lidOf.get(phone)
+  if (linked) jids.add(bareJid(linked))
+  try {
+    const lid = await readOwnLid(instance, signal)
+    if (lid && LID_SHAPE.test(lid)) jids.add(bareJid(lid))
+  }
+  catch (error) {
+    const timedOut = !signal.aborted && (error as { code?: unknown } | undefined)?.code === STATEMENT_TIMEOUT_CODE
+    if (!timedOut) throw error
+    log(`connection ${instance.id}: the account's own LID was not found in time (mentions by LID won't wake for now)`)
+    return keep({ complete: false, retry: false })
+  }
+  return keep({ complete: true, retry: false })
 }
 
 /**
@@ -664,15 +718,16 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
   const deadline = Date.now() + ENQUEUE_DEADLINE_MS
 
   // Read at most once per delivery, and only when some wake webhook needs it.
-  let own: { jids?: ReadonlySet<string>, sent?: ReadonlySet<string> } | undefined
+  let own: { ids?: OwnIds, sent?: ReadonlySet<string> } | undefined
   const ownFacts = async (instanceId: string) => {
     if (own) return own
     own = {}
     const instance = await getRow<AppInstance>('instances', instanceId).catch(() => undefined)
     const anyMentionNeed = targets.some(t => needsOwnJids(triggerOf(t), items))
     if (instance && anyMentionNeed) {
-      own.jids = await withDeadline(ownAccountJids(instance), OWN_JIDS_ENQUEUE_WAIT_MS, 'own account ids')
-        .catch(() => undefined)
+      // Late or failed: what was learned so far (the phone JID, usually).
+      own.ids = await ownAccountIds(instance, AbortSignal.timeout(OWN_JIDS_ENQUEUE_WAIT_MS), { incompleteOk: true })
+        .catch(() => cachedOwnIds(instanceId))
     }
     const fromMeIds = items.filter(i => i.fromMe && i.id && i.text !== undefined).map(i => i.id!)
     own.sent = await ownSendsAmong(sql, instanceId, fromMeIds).catch((error: unknown) => {
@@ -696,7 +751,8 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
         const matchWord = wakeWordMatcher(trigger.wakeWords)
         accepts = item => messageTriggers(
           { ...item, sentByApp: item.fromMe && item.id !== undefined && facts.sent?.has(item.id) === true },
-          trigger, matchWord, facts.jids)
+          trigger, matchWord, facts.ids?.jids)
+          || mentionUndecided(item, trigger, facts.ids)
         break
       }
       default:
@@ -949,8 +1005,8 @@ async function wakeConfirmed(
   // Wake words first: the own ids are another read, needed only for mentions.
   if (items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, undefined))) return true
   if (!needsOwnJids(trigger, items)) return false
-  const ownJids = await ownAccountJids(instance)
-  return items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, ownJids))
+  const { jids } = await ownAccountIds(instance, signal)
+  return items.some(i => messageTriggers({ ...i, sentByApp: sentByApp(i) }, trigger, matchWord, jids))
 }
 
 type PostOutcome =

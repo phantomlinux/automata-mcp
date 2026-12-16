@@ -885,7 +885,7 @@ dbTest('(32a) the account\'s LID stored only as the alternate participant of its
   await addMessage(s.instance, GROUP, {
     fromMe: true, participant: OWN_PHONE, participantAlt: OWN_LID, message: { conversation: 'hi' }, ageSec: 3600,
   })
-  assert.equal(await mods['evolution-db'].readOwnLid(s.instance), OWN_LID)
+  assert.equal(await mods['evolution-db'].readOwnLid(s.instance, deadline()), OWN_LID)
 
   assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OTHER_LID] })]), 0, 'someone else mentioned')
   assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 1, 'own LID')
@@ -893,6 +893,92 @@ dbTest('(32a) the account\'s LID stored only as the alternate participant of its
   await makeDue(s.token)
   assert.equal(await mw.runMessageWebhookWorker(), 1)
   assert.equal((await eventsOf(s.token))[0].status, 'delivered')
+})
+
+/**
+ * Run `work` while every read of Evolution's "Message" waits on a lock — the
+ * message database being slow, for real. `"Instance"` still answers.
+ */
+async function whileMessagesAreSlow(work) {
+  let release
+  const released = new Promise((resolve) => { release = resolve })
+  let locked
+  const isLocked = new Promise((resolve) => { locked = resolve })
+  const holder = sql.begin(async (tx) => {
+    await tx`LOCK TABLE public."Message" IN ACCESS EXCLUSIVE MODE`
+    locked()
+    await released
+  })
+  await isLocked
+  try {
+    return await work()
+  }
+  finally {
+    release()
+    await holder
+  }
+}
+
+/** Statements still waiting for the lock above = message-database reads nobody cancelled. */
+async function waitingMessageReads() {
+  const [row] = await admin`
+    SELECT count(*)::int AS n FROM pg_stat_activity
+    WHERE datname = ${dbName} AND wait_event_type = 'Lock' AND query LIKE '%"Message"%'`
+  return row.n
+}
+
+dbTest('(32b) the own-LID lookup is slow at enqueue: the mention is queued, the read cancelled, delivery decides', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  await addMessage(s.instance, GROUP, { fromMe: true, participant: OWN_LID, message: { conversation: 'hi' }, ageSec: 3600 })
+  await addMessage(s.instance, GROUP, { message: { conversation: '@111 look' }, contextInfo: { mentionedJid: [OWN_LID] }, participant: OTHER_LID })
+
+  await whileMessagesAreSlow(async () => {
+    assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 1, 'kept: not known yet is not "no"')
+    await pause(100)
+    assert.equal(await waitingMessageReads(), 0, 'the lookup was cancelled when enqueue gave up')
+
+    // The phone number is known regardless, so mentions by number are still decided here.
+    assert.equal(await enqueue(s.instance.name, [hint(PHONE, { mentioned: [OWN_PHONE] })]), 1, 'own number')
+    assert.equal(await enqueue(s.instance.name, [hint(PHONE, { mentioned: [PHONE] })]), 0, 'someone else\'s number')
+    assert.equal(await enqueue(s.instance.name, [hint(PHONE, { text: 'no mention' })]), 0)
+  })
+
+  await makeDue(s.token, (await eventsOf(s.token)).find(r => r.chat_jid === GROUP).id)
+  assert.equal(await mw.runMessageWebhookWorker(), 1)
+  const row = (await eventsOf(s.token)).find(r => r.chat_jid === GROUP)
+  assert.equal(row.status, 'delivered', 'delivery looked the ids up again')
+})
+
+dbTest('(32c) a mention kept undecided that turns out to be someone else is dropped at delivery', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: [] } })
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${OWN_PHONE})`
+  await addMessage(s.instance, GROUP, { fromMe: true, participant: OWN_LID, message: { conversation: 'hi' }, ageSec: 3600 })
+  await addMessage(s.instance, GROUP, { message: { conversation: '@222 look' }, contextInfo: { mentionedJid: [OTHER_LID] }, participant: OTHER_LID })
+  await whileMessagesAreSlow(async () => {
+    assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OTHER_LID] })]), 1)
+  })
+  await makeDue(s.token)
+  await mw.runMessageWebhookWorker()
+  assert.equal((await eventsOf(s.token))[0].status, 'dropped')
+  assert.equal(receiver.requests.length, 0)
+})
+
+dbTest('(32d) with mentions off, a slow lookup queues nothing', async () => {
+  const s = await setup({ webhook: { triggerMode: 'wake', wakeWords: ['mata'], mentionsMe: false } })
+  await whileMessagesAreSlow(async () => {
+    assert.equal(await enqueue(s.instance.name, [hint(GROUP, { mentioned: [OWN_LID] })]), 0)
+  })
+})
+
+dbTest('(32e) readOwnLid stops at its caller\'s signal', async () => {
+  const s = await setup()
+  await whileMessagesAreSlow(async () => {
+    const started = Date.now()
+    await assert.rejects(mods['evolution-db'].readOwnLid(s.instance, AbortSignal.timeout(100)))
+    assert.ok(Date.now() - started < 1_500, 'well before its own 3 s timeout')
+    assert.equal(await waitingMessageReads(), 0)
+  })
 })
 
 dbTest('(33) minimum interval across two workers: later triggers fold into one notice at the interval end, new id', async () => {

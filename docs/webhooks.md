@@ -345,6 +345,11 @@ toward a notice only if:
   messages, or a LID link to its number. An account that has never posted in
   such a group may not be recognised when mentioned by LID until it has; a
   wake word always works.
+  When those ids can't be read quickly enough while the message arrives,
+  a message that may mention the account is queued anyway and decided just
+  before delivery, so a slow database doesn't lose the mention; one that turns
+  out to mention somebody else is dropped there (it may be in `count` if the
+  same notice also covers a message that does count).
 
 Your own messages (sent from your phone or WhatsApp Web) count when they
 contain a wake word — so you can wake the bot yourself — but never by
