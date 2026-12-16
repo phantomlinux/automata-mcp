@@ -263,7 +263,12 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
 - `chatJid` is the literal chat id — pass it unchanged as `read-messages`' `jid`
   (never strip `@lid`; see [WhatsApp connections](whatsapp.md)).
 - `since` / `until` = the oldest and newest message the notice covers;
-  `count` = how many. Read with `since` to get just the new ones.
+  `count` = how many. Read with `since` to get just the new ones — except in
+  wake mode, where they cover only the messages that woke the bot: leave
+  `since` out there, or you miss what was written before the call.
+- `hint` is one of two fixed texts. The one above is for **Every new message**;
+  in wake mode it tells the agent to leave `since` out and read the messages
+  before the call too.
 - `webhook-id` = `eventId`, the same on every retry of one notice. You may
   receive one notice more than once (see "Running several replicas"):
   **deduplicate on `webhook-id`**.
@@ -365,9 +370,11 @@ Messages that don't count queue nothing at all, and `count` in the notice is
 the number of messages that did. The text is read in memory when Evolution
 reports the message and again from the message database just before delivery
 (see "Confirmed before it is sent"); it is never stored, logged or put in the
-notice. A notice still says only *which chat, how many, since when*: when
-woken, the agent reads the chat with `read-messages` (with `since`, or a little
-before it for context).
+notice. A notice still says only *which chat, how many, since when*, and
+`since` is the first message that **woke** the bot, not the first new one.
+People usually write the context first and call the bot last, so when woken the
+agent should read the chat with `read-messages` **without** `since`; the
+notice's `hint` says so.
 
 Wake mode needs the connection's message database — without one every
 notice is dropped (*message database not available*), as in all mode.
@@ -603,8 +610,11 @@ WhatsApp whenever someone writes:
    Save. You can ignore the signing secret if Grok Bot only checks the bearer
    key.
 4. In the agent's instructions, tell it what the notice means: *when triggered,
-   call `read-messages` with `jid` = the payload's `chatJid` and `since` = its
-   `since`, then act on what you read.*
+   call `read-messages` with `jid` = the payload's `chatJid` and `limit` = 50,
+   without `since`. Find the latest message that calls you; the messages before
+   it, back to your last reply, are its context. Read the next page if the
+   context starts earlier. Then do what it asks and reply once.* (With **Every
+   new message** instead of wake mode, pass `since` = the payload's `since`.)
 5. **Deduplicate on `webhook-id`.** A notice can arrive more than once (a retry
    after a timeout that did reach you, or a replica taking over). If the
    trigger can't drop repeats itself, tell the agent to ignore a run whose

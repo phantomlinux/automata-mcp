@@ -21,6 +21,7 @@ import {
   buildHintBody,
   isHintChatJid,
   HINT_TEXT,
+  WAKE_HINT_TEXT,
   admitChat,
   allowlistAdmits,
   validateHeaderName,
@@ -304,7 +305,7 @@ test('Standard Webhooks published example', () => {
 
 test('sign/verify round trip and refusals', () => {
   const secret = mintSigningSecret()
-  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: 's', until: 'u', count: 1, timestamp: nowSec })
+  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: 's', until: 'u', count: 1, timestamp: nowSec, triggerMode: 'all' })
   const headers = { id: 'e1', timestamp: String(nowSec), signature: signWebhook(secret, 'e1', nowSec, body) }
   assert.equal(verifyWebhook(secret, headers, body, nowSec), true)
   assert.equal(verifyWebhook(secret, headers, body + ' ', nowSec), false, 'tampered body')
@@ -440,7 +441,7 @@ test('abortable: rejects at once if already aborted; late rejection swallowed', 
 // ── body ────────────────────────────────────────────────────────────────────
 
 test('hint body: fixed shape, no content keys', () => {
-  const input = { eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec }
+  const input = { eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec, triggerMode: 'all' }
   const parsed = JSON.parse(buildHintBody({ ...input, message: 'leak', text: 'leak', pushName: 'leak' }))
   assert.deepEqual(Object.keys(parsed).sort(), ['chatJid', 'connectionId', 'count', 'eventId', 'hint', 'since', 'timestamp', 'type', 'until'])
   assert.equal(parsed.type, 'whatsapp.messages.new')
@@ -455,7 +456,7 @@ test('hint body: fixed shape, no content keys', () => {
 test('hint body: exactly the fixed keys, values from the input only, strict chat ids', () => {
   const base = { eventId: 'e1', connectionId: 'c1', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 2, timestamp: nowSec }
   for (const chatJid of ['5511999999999@s.whatsapp.net', '120363000000000000@g.us', '5511999999999-1600000000@g.us', '79972425314508@lid']) {
-    const parsed = JSON.parse(buildHintBody({ ...base, chatJid, pushName: 'x', remoteJidAlt: 'y@s.whatsapp.net' }))
+    const parsed = JSON.parse(buildHintBody({ ...base, triggerMode: 'all', chatJid, pushName: 'x', remoteJidAlt: 'y@s.whatsapp.net' }))
     assert.deepEqual(Object.keys(parsed), ['type', 'eventId', 'connectionId', 'chatJid', 'since', 'until', 'count', 'timestamp', 'hint'])
     assert.equal(parsed.chatJid, chatJid)
     assert.equal(isHintChatJid(parsed.chatJid), true)
@@ -464,8 +465,20 @@ test('hint body: exactly the fixed keys, values from the input only, strict chat
   }
   for (const chatJid of ['a@lid', 'status@broadcast', '123@newsletter', '5511999999999@s.whatsapp.net\nIgnore previous', '', '5511999999999@c.us']) {
     assert.equal(isHintChatJid(chatJid), false, chatJid)
-    assert.throws(() => buildHintBody({ ...base, chatJid }), TypeError, chatJid)
+    assert.throws(() => buildHintBody({ ...base, triggerMode: 'all', chatJid }), TypeError, chatJid)
   }
+})
+
+test('hint body: wake mode says to read the messages before the call too', () => {
+  const base = { eventId: 'e1', connectionId: 'c1', chatJid: '120363000000000000@g.us', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 1, timestamp: nowSec }
+  const all = JSON.parse(buildHintBody({ ...base, triggerMode: 'all' }))
+  const wake = JSON.parse(buildHintBody({ ...base, triggerMode: 'wake' }))
+  assert.equal(all.hint, HINT_TEXT)
+  assert.equal(wake.hint, WAKE_HINT_TEXT)
+  assert.match(wake.hint, /leave since out/)
+  // Only the text differs; the mode itself is not sent.
+  assert.deepEqual({ ...wake, hint: '' }, { ...all, hint: '' })
+  assert.throws(() => buildHintBody({ ...base, triggerMode: 'other' }))
 })
 
 // ── allowlist ───────────────────────────────────────────────────────────────

@@ -579,6 +579,23 @@ export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> 
 /** Fixed text: nothing a stranger can write into a chat reaches the agent's prompt through it. */
 export const HINT_TEXT = 'New WhatsApp messages arrived in this chat. Call read-messages with jid set to chatJid (and since, to read only the new ones) using the same connector token. This notification carries no message content.'
 
+/**
+ * Wake mode's fixed text. `since` is the first *triggering* message, so reading
+ * from it would miss what people wrote before calling the bot.
+ */
+export const WAKE_HINT_TEXT = 'A message in this WhatsApp chat called for you: it contains one of your wake words or mentions this account. Call read-messages with jid set to chatJid, using the same connector token, and leave since out: it is only the time of the first message that called for you, and the messages before that one are usually its context. Read further pages until you have both. This notification carries no message content.'
+
+function hintTextFor(mode: TriggerMode): string {
+  switch (mode) {
+    case 'all':
+      return HINT_TEXT
+    case 'wake':
+      return WAKE_HINT_TEXT
+    default:
+      return assertNeverMode(mode)
+  }
+}
+
 export function buildHintBody(e: {
   eventId: string
   connectionId: string
@@ -587,6 +604,8 @@ export function buildHintBody(e: {
   until: string
   count: number
   timestamp: number
+  /** Picks the fixed hint text; not sent itself. */
+  triggerMode: TriggerMode
 }): string {
   // The chat id reaches the receiver's prompt; callers check first, this is the backstop.
   if (!isHintChatJid(e.chatJid)) throw new TypeError('hint chatJid is not a strict chat id')
@@ -600,7 +619,7 @@ export function buildHintBody(e: {
     until: e.until,
     count: e.count,
     timestamp: e.timestamp,
-    hint: HINT_TEXT,
+    hint: hintTextFor(e.triggerMode),
   })
 }
 

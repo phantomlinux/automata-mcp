@@ -1235,6 +1235,7 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     until: e.last_message_at,
     count: e.message_count,
     timestamp,
+    triggerMode: triggerOf(webhook).mode,
   })
   const headers: Record<string, string> = {
     'content-type': 'application/json',
