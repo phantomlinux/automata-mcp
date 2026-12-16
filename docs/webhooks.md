@@ -415,7 +415,7 @@ The next message in that chat queues a notice as usual.
   for delivery, under the same lock as the caps). The default, 10, is exactly
   the spacing every webhook had before the setting existed.
 - **Caps.** At most **30 deliveries per minute per webhook**, and **30 per
-  minute per connection** across every token's webhook on it, enforced when a
+  minute per connection** (configurable) across every token's webhook on it, enforced when a
   notice is picked for delivery — across every replica, not per replica. Over
   either, a notice stays queued until a later pass has room — postponed, not
   failed, not counted as an attempt. See "Limits".
@@ -445,23 +445,26 @@ The next message in that chat queues a notice as usual.
 |---|---|---|---|
 | Webhooks per organization | 10 | `NUXT_MESSAGE_WEBHOOKS_PER_ORG` | creating one (422) |
 | Webhooks turned on per connection | 3 | `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION` | creating one, or turning one on (422) |
-| Deliveries per connection | 30 / min | fixed | picking notices for delivery (postponed) |
+| Deliveries per connection | 30 / min | `NUXT_MESSAGE_WEBHOOK_CONNECTION_RATE_PER_MINUTE` (1–600) | picking notices for delivery (postponed) |
 | Deliveries per webhook | 30 / min | fixed | picking notices for delivery (postponed) |
 
 - Both counts cover webhooks on live tokens only: one on a revoked or expired
   token can never deliver or be turned on again, so it holds no slot.
 - Changing a webhook that already exists never counts against the per-org
   limit; turning one off, or deleting it, is always allowed.
-- `0` = no limit; a blank or unreadable value = the default.
+- For the two counts, `0` = no limit; a blank or unreadable value = the default.
+- For the per-connection rate, anything but a whole number from 1 to 600 = the
+  default, `0` included: a rate always protects the receiver. Each webhook stays
+  at 30 a minute, so raising it only helps a connection with several webhooks.
 - A webhook can't be turned on (or created on) for an expired token: 422
   *"This token has expired."*
 - The per-connection cap on webhooks bounds fan-out: each webhook on a
   connection is another POST for the same message. The per-connection rate
   bounds what all of them together send.
 
-The two webhook counts are the operator's to choose: set
-`NUXT_MESSAGE_WEBHOOKS_PER_ORG` and `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION` on
-the web service (restart to apply). They are deployment-wide — the same on every
+The two webhook counts and the per-connection rate are the operator's to choose:
+set `NUXT_MESSAGE_WEBHOOKS_PER_ORG`, `NUXT_MESSAGE_WEBHOOKS_PER_CONNECTION` and
+`NUXT_MESSAGE_WEBHOOK_CONNECTION_RATE_PER_MINUTE` on the web service (restart to apply). They are deployment-wide — the same on every
 plan — and the defaults above are the recommended starting point.
 
 ## Where it may point

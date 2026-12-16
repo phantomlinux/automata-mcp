@@ -94,7 +94,7 @@ beforeEach(async () => {
             WHERE status IN ('pending', 'delivering')`
   Object.assign(shim.config, {
     webhookSecret: 'test-webhook-secret', allowPrivateTargets: true,
-    messageWebhooksPerOrg: '', messageWebhooksPerConnection: '',
+    messageWebhooksPerOrg: '', messageWebhooksPerConnection: '', messageWebhookConnectionRatePerMinute: '',
   })
   shim.config.evolutionDatabaseUrl = shim.config.databaseUrl
   for (const name of Object.keys(shim.override)) delete shim.override[name]
@@ -694,6 +694,26 @@ dbTest('(23) per-connection rate: two webhooks, 40 due rows → at most 30 POSTs
     assert.equal(r.status, 'pending')
     assert.equal(r.attempts, 0)
   }
+})
+
+dbTest('(23a) a configured per-connection rate: notices beyond it wait, and go out once it is raised', async () => {
+  const s = await setup()
+  const chats = Array.from({ length: 5 }, (_, n) => `55119300000${n}@s.whatsapp.net`)
+  for (const jid of chats) {
+    await addMessage(s.instance, jid)
+    await enqueue(s.instance.name, [hint(jid)])
+  }
+  await makeDue(s.token)
+  shim.config.messageWebhookConnectionRatePerMinute = '2'
+  while (await mw.runMessageWebhookWorker() > 0);
+  assert.equal(receiver.requests.length, 2)
+  const waiting = (await eventsOf(s.token)).filter(r => r.status === 'pending')
+  assert.equal(waiting.length, 3)
+  assert.ok(waiting.every(r => r.attempts === 0), 'postponed at no attempt cost')
+
+  shim.config.messageWebhookConnectionRatePerMinute = 'typo'
+  while (await mw.runMessageWebhookWorker() > 0);
+  assert.equal(receiver.requests.length, 5, 'unreadable = the default 30')
 })
 
 dbTest('(24) expired token: enabling is 422; turning off and deleting are allowed', async () => {

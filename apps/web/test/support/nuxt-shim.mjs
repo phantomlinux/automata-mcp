@@ -44,6 +44,7 @@ export const config = {
   webhookSecret: 'test-webhook-secret',
   messageWebhooksPerOrg: '',
   messageWebhooksPerConnection: '',
+  messageWebhookConnectionRatePerMinute: '',
   public: {},
 }
 

@@ -27,7 +27,8 @@ import {
   MAX_DELIVERY_ATTEMPTS,
   DEBOUNCE_MS,
   WEBHOOK_RATE_PER_MINUTE,
-  CONNECTION_RATE_PER_MINUTE,
+  connectionRatePerMinute,
+  DEFAULT_CONNECTION_RATE_PER_MINUTE,
   DEFAULT_WEBHOOKS_PER_ORG,
   DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
   webhookLimit,
@@ -372,11 +373,21 @@ test('webhook count limits from runtime config', () => {
   assert.equal(webhookLimit('-1', 10), 10)
 })
 
+test('connectionRatePerMinute: a whole number from 1 to 600, anything else = 30', () => {
+  for (const [value, expected] of [['1', 1], ['45', 45], [45, 45], [' 600 ', 600]]) {
+    assert.equal(connectionRatePerMinute(value), expected, JSON.stringify(value))
+  }
+  // 0 is no "unlimited" here: the rate protects receivers.
+  for (const value of [undefined, null, '', '  ', '0', 0, '-5', '601', '12.5', 'ten', '30/min', 'Infinity', true, {}]) {
+    assert.equal(connectionRatePerMinute(value), 30, JSON.stringify(value))
+  }
+})
+
 test('constants', () => {
   assert.equal(MAX_DELIVERY_ATTEMPTS, 6)
   assert.equal(DEBOUNCE_MS, 10_000)
   assert.equal(WEBHOOK_RATE_PER_MINUTE, 30)
-  assert.equal(CONNECTION_RATE_PER_MINUTE, 30)
+  assert.equal(DEFAULT_CONNECTION_RATE_PER_MINUTE, 30)
   assert.equal(DEFAULT_WEBHOOKS_PER_ORG, 10)
   assert.equal(DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION, 3)
   assert.equal(DELIVERY_DEADLINE_MS, 10_000)

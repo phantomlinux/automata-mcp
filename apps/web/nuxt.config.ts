@@ -179,6 +179,9 @@ export default defineNuxtConfig({
     // server/utils/message-webhook-core.ts; see docs/webhooks.md "Limits".
     messageWebhooksPerOrg: '10',
     messageWebhooksPerConnection: '3',
+    // Deliveries per minute per connection, over all its webhooks: 1 to 600,
+    // anything else = 30 (0 is not "no limit").
+    messageWebhookConnectionRatePerMinute: '30',
     // Optional Redis for state that should hold across replicas — those
     // budgets, and the short-lived caches in shared-cache.ts (chat listing,
     // history setting). Set on the hosted offering; unset, both are kept

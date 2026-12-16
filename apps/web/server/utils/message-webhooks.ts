@@ -11,7 +11,7 @@ import {
   allowlistAdmits,
   bareJid,
   buildHintBody,
-  CONNECTION_RATE_PER_MINUTE,
+  connectionRatePerMinute,
   DEBOUNCE_MS,
   DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
   DEFAULT_MIN_INTERVAL_SECONDS,
@@ -1314,7 +1314,7 @@ async function retryOrFail(
  *
  * **Rate caps are spent here**: a webhook gets `WEBHOOK_RATE_PER_MINUTE` minus
  * its POSTs in the last minute minus its rows in flight, and likewise per
- * connection (`CONNECTION_RATE_PER_MINUTE`, over every webhook on it). Rows
+ * connection (`connectionRatePerMinute`, over every webhook on it). Rows
  * beyond stay `pending` at no attempt cost. Checking per delivery instead let
  * concurrent deliveries read the same count and all go.
  *
@@ -1326,6 +1326,7 @@ async function retryOrFail(
  * the lock wait and would hand out a lease already partly spent.
  */
 export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<ClaimedEvent[]> {
+  const connectionRate = connectionRatePerMinute(useRuntimeConfig().messageWebhookConnectionRatePerMinute)
   const sql = await appDb()
   return await sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(${CLAIM_LOCK}::bigint)`
@@ -1361,7 +1362,7 @@ export async function claimMessageWebhookEvents(limit = CLAIM_LIMIT): Promise<Cl
       -- ones too: their attempts were real POSTs from this connection).
       connection_budget AS (
         SELECT c.instance,
-               ${CONNECTION_RATE_PER_MINUTE}::integer
+               ${connectionRate}::integer
                - (SELECT count(*) FROM app.message_webhook_attempts a
                   JOIN app.message_webhooks cw ON cw.token_id = a.webhook
                   WHERE cw.instance = c.instance AND a.at > now() - interval '60 seconds')

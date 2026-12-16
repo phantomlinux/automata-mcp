@@ -12,7 +12,8 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 export const DEBOUNCE_MS = 10_000
 export const WEBHOOK_RATE_PER_MINUTE = 30
 /** Across every token's webhook on a connection: the per-webhook cap alone multiplies with the token count. */
-export const CONNECTION_RATE_PER_MINUTE = WEBHOOK_RATE_PER_MINUTE
+export const DEFAULT_CONNECTION_RATE_PER_MINUTE = 30
+export const MAX_CONNECTION_RATE_PER_MINUTE = 600
 export const DEFAULT_WEBHOOKS_PER_ORG = 10
 export const DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION = 3
 
@@ -26,6 +27,18 @@ export function webhookLimit(value: unknown, fallback: number): number {
   if (!Number.isFinite(parsed) || parsed < 0) return fallback
   return Math.floor(parsed)
 }
+
+/**
+ * Deliveries per minute per connection, from runtime config: a whole number in
+ * [1, MAX_CONNECTION_RATE_PER_MINUTE], anything else = the default. Unlike
+ * `webhookLimit`, 0 is not "no limit": the rate is what protects receivers.
+ */
+export function connectionRatePerMinute(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN
+  const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_CONNECTION_RATE_PER_MINUTE
+  return valid ? parsed : DEFAULT_CONNECTION_RATE_PER_MINUTE
+}
+
 export const DELIVERY_DEADLINE_MS = 10_000
 /** One claimed delivery's whole run (auth reads, DNS, POST); then its AbortSignal fires. */
 export const DELIVERY_WORK_DEADLINE_MS = DELIVERY_DEADLINE_MS + 20_000
