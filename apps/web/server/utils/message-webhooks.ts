@@ -28,6 +28,7 @@ import {
   LEASE_MS,
   MAX_DELIVERY_ATTEMPTS,
   MAX_MIN_INTERVAL_SECONDS,
+  MIN_MIN_INTERVAL_SECONDS,
   type MessageHint,
   type MessageItem,
   messageTriggers,
@@ -202,7 +203,7 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
 
 /**
  * The trigger and pacing a save leaves stored, from the input over what is
- * stored (or the defaults, which keep a webhook as it was before wake mode).
+ * stored, or the defaults for a new webhook.
  * Switching to wake mode with no words given and none stored uses
  * `DEFAULT_WAKE_WORDS`; an explicit empty list stays empty (mentions only).
  * Wake mode that could never trigger — no words, mentions off — is refused.
@@ -234,7 +235,7 @@ export function resolveTriggerSettings(
 
   const minIntervalSeconds = input.minIntervalSeconds ?? stored?.min_interval_seconds ?? DEFAULT_MIN_INTERVAL_SECONDS
   if (!validMinInterval(minIntervalSeconds)) {
-    invalid(`Minimum interval: whole seconds from ${DEFAULT_MIN_INTERVAL_SECONDS} to ${MAX_MIN_INTERVAL_SECONDS}.`)
+    invalid(`Minimum interval: whole seconds from ${MIN_MIN_INTERVAL_SECONDS} to ${MAX_MIN_INTERVAL_SECONDS}.`)
   }
   return { triggerMode, wakeWords, mentionsMe, minIntervalSeconds }
 }

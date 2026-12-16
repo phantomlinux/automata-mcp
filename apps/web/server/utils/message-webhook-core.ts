@@ -255,8 +255,10 @@ export const MAX_WAKE_WORDS = 20
 export const MAX_WAKE_WORD_LENGTH = 40
 
 /** = DEBOUNCE_MS: the coalescing window is the shortest spacing there is. */
-export const DEFAULT_MIN_INTERVAL_SECONDS = DEBOUNCE_MS / 1000
+export const MIN_MIN_INTERVAL_SECONDS = DEBOUNCE_MS / 1000
 export const MAX_MIN_INTERVAL_SECONDS = 86_400
+/** A new webhook's spacing when none is given. Stored webhooks keep theirs. */
+export const DEFAULT_MIN_INTERVAL_SECONDS = 300
 
 /** Where a message's readable text sits, after unwrapping (captions of images and videos included). */
 function textOf(content: Rec): string | undefined {
@@ -412,10 +414,10 @@ export function validateWakeWords(list: readonly unknown[]): { words: string[] }
   return { words }
 }
 
-/** A minimum interval as stored: whole seconds in [DEFAULT_MIN_INTERVAL_SECONDS, MAX_MIN_INTERVAL_SECONDS]. */
+/** A minimum interval as stored: whole seconds in [MIN_MIN_INTERVAL_SECONDS, MAX_MIN_INTERVAL_SECONDS]. */
 export function validMinInterval(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value)
-    && value >= DEFAULT_MIN_INTERVAL_SECONDS && value <= MAX_MIN_INTERVAL_SECONDS
+    && value >= MIN_MIN_INTERVAL_SECONDS && value <= MAX_MIN_INTERVAL_SECONDS
 }
 
 // ── Standard Webhooks signing (https://www.standardwebhooks.com) ───────────

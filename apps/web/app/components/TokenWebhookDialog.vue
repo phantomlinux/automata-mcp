@@ -35,9 +35,10 @@ interface WebhookView {
 
 /** = the server's DEFAULT_WAKE_WORDS: what switching to wake mode with no words fills in. */
 const DEFAULT_WAKE_WORDS = ['mata']
-/** = DEFAULT_MIN_INTERVAL_SECONDS / MAX_MIN_INTERVAL_SECONDS (message-webhook-core.ts). */
+/** = MIN_ / MAX_ / DEFAULT_MIN_INTERVAL_SECONDS (message-webhook-core.ts). */
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 86_400
+const DEFAULT_INTERVAL = 300
 
 interface DeliveryView {
   id: string
@@ -71,7 +72,7 @@ const enabled = ref(true)
 const triggerMode = ref<'all' | 'wake'>('all')
 const wakeWordsText = ref('')
 const mentionsMe = ref(true)
-const minIntervalSeconds = ref<number | string>(MIN_INTERVAL)
+const minIntervalSeconds = ref<number | string>(DEFAULT_INTERVAL)
 
 /**
  * The user switching the mode (not fillForm, which may load a mentions-only
@@ -124,7 +125,7 @@ function fillForm(w: WebhookView | null) {
   wakeWordsText.value = (w?.wakeWords ?? []).join('\n')
   triggerMode.value = w?.triggerMode ?? 'all'
   mentionsMe.value = w?.mentionsMe ?? true
-  minIntervalSeconds.value = w?.minIntervalSeconds ?? MIN_INTERVAL
+  minIntervalSeconds.value = w?.minIntervalSeconds ?? DEFAULT_INTERVAL
 }
 
 async function load() {

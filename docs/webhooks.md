@@ -125,8 +125,8 @@ has **Webhook** in its row:
   default).
 - **Minimum interval (seconds)** — at most one notice **per chat** this often
   (each chat has its own interval; it is not a limit on the webhook as a
-  whole); `10` (the default) = only the normal 10-second combining. From 10 to
-  86400. See "Pacing".
+  whole). `300` (5 minutes) for a new webhook; `10` = only the normal 10-second
+  combining. From 10 to 86400. See "Pacing".
 - **Enabled** — off keeps the settings and sends nothing.
 - **Rotate signing secret** — issues a new one; see below.
 - **Delete webhook** — removes it and its delivery history. The token keeps
@@ -189,7 +189,7 @@ a new webhook gets the defaults):
 | `triggerMode` | `"all"` or `"wake"` | `"all"` |
 | `wakeWords` | up to 20 strings, 1–40 characters each; `[]` = none (mentions only) | `[]`; switching to `"wake"` without giving any and with none stored uses `["mata"]` |
 | `mentionsMe` | boolean | `true` |
-| `minIntervalSeconds` | whole seconds, 10–86400 | `10` |
+| `minIntervalSeconds` | whole seconds, 10–86400 | `300` |
 
 Wake mode with no wake words and `mentionsMe: false` would never send
 anything, and is refused (422).
@@ -411,7 +411,7 @@ The next message in that chat queues a notice as usual.
   even while the previous one is still being delivered (retries of an earlier
   notice come on top). Only a notice that has never been sent gathers
   messages — see retries below.
-- **Minimum interval** (`minIntervalSeconds`, default 10). At most one notice
+- **Minimum interval** (`minIntervalSeconds`, default 300 = 5 minutes). At most one notice
   per chat per interval: the first message after a quiet period goes out after
   the normal 10 s, and later ones within the interval are combined into one
   notice sent when the interval ends — not lost, not sent twice, with its own
@@ -420,8 +420,9 @@ The next message in that chat queues a notice as usual.
   sent) doesn't hold the next one back. It is counted **per chat**: a webhook
   watching five busy chats with 900 s can send five notices per 15 minutes.
   Enforced across every replica (it is checked again when a notice is picked
-  for delivery, under the same lock as the caps). The default, 10, is exactly
-  the spacing every webhook had before the setting existed.
+  for delivery, under the same lock as the caps). The shortest, 10, is
+  exactly the spacing every webhook had before the setting existed; webhooks
+  saved with it keep it until changed.
 - **Caps.** At most **30 deliveries per minute per webhook**, and **30 per
   minute per connection** (configurable) across every token's webhook on it, enforced when a
   notice is picked for delivery — across every replica, not per replica. Over

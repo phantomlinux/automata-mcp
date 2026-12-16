@@ -17,6 +17,7 @@ import {
   extractMessageItems,
   hintsFrom,
   MAX_MIN_INTERVAL_SECONDS,
+  MIN_MIN_INTERVAL_SECONDS,
   messageTriggers,
   needsOwnJids,
   textAndMentions,
@@ -290,8 +291,9 @@ test('wake words: trimmed, de-duplicated, 1–40 characters, at most 20', () => 
   assert.deepEqual(DEFAULT_WAKE_WORDS, ['mata'])
 })
 
-test('minimum interval: whole seconds, 10 (= coalescing window) to 86400', () => {
-  assert.equal(DEFAULT_MIN_INTERVAL_SECONDS * 1000, DEBOUNCE_MS, 'default = today\'s spacing')
+test('minimum interval: whole seconds, 10 (= coalescing window) to 86400, default 300', () => {
+  assert.equal(MIN_MIN_INTERVAL_SECONDS * 1000, DEBOUNCE_MS, 'the coalescing window is the floor')
+  assert.equal(DEFAULT_MIN_INTERVAL_SECONDS, 300)
   for (const ok of [10, 11, 900, 86_400]) assert.equal(validMinInterval(ok), true, String(ok))
   for (const bad of [9, 0, -1, 86_401, 10.5, '900', null, Number.NaN]) assert.equal(validMinInterval(bad), false, String(bad))
   assert.equal(MAX_MIN_INTERVAL_SECONDS, 86_400)

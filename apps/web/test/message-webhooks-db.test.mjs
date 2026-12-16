@@ -163,13 +163,14 @@ async function newToken(f, instance, over = {}) {
   return token
 }
 
-/** Org + connection + token + an enabled webhook to the receiver. */
+/** Org + connection + token + an enabled webhook to the receiver, spaced 10 s (the shortest) unless told otherwise. */
 async function setup({ token: tokenOver = {}, webhook: webhookOver = {} } = {}) {
   const f = await newOrg()
   const instance = await newInstance(f)
   const token = await newToken(f, instance, tokenOver)
   const { signingSecret } = await mw.upsertMessageWebhook(token, {
-    url: receiver.url, authHeader: { name: 'Authorization', value: 'Bearer receiver-credential' }, ...webhookOver,
+    url: receiver.url, authHeader: { name: 'Authorization', value: 'Bearer receiver-credential' },
+    minIntervalSeconds: 10, ...webhookOver,
   }, f.user.id)
   return { ...f, instance, token, signingSecret }
 }
@@ -768,15 +769,21 @@ const OWN_LID = '111111111111111@lid'
 const OTHER_LID = '222222222222222@lid'
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-dbTest('(27) defaults keep an existing webhook as it was: all mode, 10 s, mentions on, no words', async () => {
-  const s = await setup()
-  const row = await mw.getMessageWebhook(s.token.id)
+dbTest('(27) a new webhook\'s defaults: all mode, 5 min, mentions on, no words; a stored interval is kept', async () => {
+  const f = await newOrg()
+  const token = await newToken(f, await newInstance(f))
+  await mw.upsertMessageWebhook(token, { url: receiver.url }, f.user.id)
+  const row = await mw.getMessageWebhook(token.id)
   assert.equal(row.trigger_mode, 'all')
   assert.deepEqual(row.wake_words, [])
   assert.equal(row.mentions_me, true)
-  assert.equal(row.min_interval_seconds, 10)
+  assert.equal(row.min_interval_seconds, 300)
   const view = mw.toPublicWebhook(row)
-  assert.deepEqual([view.triggerMode, view.wakeWords, view.mentionsMe, view.minIntervalSeconds], ['all', [], true, 10])
+  assert.deepEqual([view.triggerMode, view.wakeWords, view.mentionsMe, view.minIntervalSeconds], ['all', [], true, 300])
+
+  const s = await setup({ webhook: { minIntervalSeconds: 10 } })
+  const { webhook } = await mw.upsertMessageWebhook(s.token, { url: receiver.url }, s.user.id)
+  assert.equal(webhook.minIntervalSeconds, 10)
 })
 
 dbTest('(28) settings: switching to wake fills ["mata"]; [] stays empty; neither words nor mentions → 422; interval bounds', async () => {
