@@ -10,7 +10,7 @@ const body = z.object({
   /** Absent keeps the stored list; `null` = every chat the token reaches. */
   chatAllowlist: z.array(z.string().max(200)).max(200).nullable().optional(),
   enabled: z.boolean().optional(),
-  /** Absent keeps the stored value ('all', ["mata"] on switching to wake, true, 10 for a new one). */
+  /** Absent keeps the stored value (for a new one: 'wake', ["mata"], true, 300). */
   triggerMode: z.enum(['all', 'wake']).optional(),
   /** Shape only here; length, count and characters are checked by validateWakeWords (422 naming the word). */
   wakeWords: z.array(z.string().max(200)).max(100).optional(),

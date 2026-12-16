@@ -116,11 +116,13 @@ has **Webhook** in its row:
   number matches the list through either id — but only where the connection's
   own message database links the two (the same links `read-messages` merges
   on), looked up at delivery; the notification's payload never decides it.
-- **Notify on** — **Every new message** (the default) or **Only when woken**
-  (wake mode: a wake word or a mention of the account; see "Wake mode").
+- **Notify on** — **Only when woken** (the default for a new webhook; wake
+  mode: a wake word or a mention of the account, see "Wake mode") or **Every
+  new message**, which wakes the receiver on ordinary chat too. Webhooks saved
+  earlier keep their mode.
 - **Wake words** (wake mode) — usually your bot's name. One per line, up to
-  20, each 1–40 characters. Switching to wake mode with none entered fills in
-  `mata`; change it or remove it.
+  20, each 1–40 characters. A new webhook, or switching to wake mode with none
+  entered, fills in `mata`; change it to your bot's name or remove it.
 - **Also when someone @mentions this WhatsApp account** (wake mode, on by
   default).
 - **Minimum interval (seconds)** — at most one notice **per chat** this often
@@ -186,8 +188,8 @@ a new webhook gets the defaults):
 
 | Field | Values | Default |
 |---|---|---|
-| `triggerMode` | `"all"` or `"wake"` | `"all"` |
-| `wakeWords` | up to 20 strings, 1–40 characters each; `[]` = none (mentions only) | `[]`; switching to `"wake"` without giving any and with none stored uses `["mata"]` |
+| `triggerMode` | `"all"` or `"wake"` | `"wake"` |
+| `wakeWords` | up to 20 strings, 1–40 characters each; `[]` = none (mentions only) | `["mata"]` in wake mode (a new webhook, or switching to `"wake"`, with none given or stored); `[]` in all mode |
 | `mentionsMe` | boolean | `true` |
 | `minIntervalSeconds` | whole seconds, 10–86400 | `300` |
 

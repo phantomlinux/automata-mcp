@@ -241,6 +241,8 @@ export function extractMessageHints(payload: unknown, nowMs: number): { instance
 
 export type TriggerMode = 'all' | 'wake'
 export const TRIGGER_MODES: readonly TriggerMode[] = ['all', 'wake']
+/** A new webhook's mode when none is given: 'all' would wake a bot on every message. Stored webhooks keep theirs. */
+export const DEFAULT_TRIGGER_MODE: TriggerMode = 'wake'
 
 /** A webhook's trigger settings. In `all` mode the other two are kept but unused. */
 export interface WebhookTrigger {

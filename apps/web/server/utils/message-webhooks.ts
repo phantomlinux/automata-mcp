@@ -15,6 +15,7 @@ import {
   DEBOUNCE_MS,
   DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
   DEFAULT_MIN_INTERVAL_SECONDS,
+  DEFAULT_TRIGGER_MODE,
   DEFAULT_WAKE_WORDS,
   DEFAULT_WEBHOOKS_PER_ORG,
   DELIVERY_DEADLINE_MS,
@@ -204,7 +205,7 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
 /**
  * The trigger and pacing a save leaves stored, from the input over what is
  * stored, or the defaults for a new webhook.
- * Switching to wake mode with no words given and none stored uses
+ * Starting in or switching to wake mode with no words given and none stored uses
  * `DEFAULT_WAKE_WORDS`; an explicit empty list stays empty (mentions only).
  * Wake mode that could never trigger — no words, mentions off — is refused.
  */
@@ -212,7 +213,7 @@ export function resolveTriggerSettings(
   input: Pick<MessageWebhookInput, 'triggerMode' | 'wakeWords' | 'mentionsMe' | 'minIntervalSeconds'>,
   stored: Pick<AppMessageWebhook, 'trigger_mode' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> | undefined,
 ): { triggerMode: TriggerMode, wakeWords: string[], mentionsMe: boolean, minIntervalSeconds: number } {
-  const triggerMode = input.triggerMode ?? stored?.trigger_mode ?? 'all'
+  const triggerMode = input.triggerMode ?? stored?.trigger_mode ?? DEFAULT_TRIGGER_MODE
   if (!TRIGGER_MODES.includes(triggerMode)) invalid('Trigger: choose "all" or "wake".')
 
   let wakeWords: string[]

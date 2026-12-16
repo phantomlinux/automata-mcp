@@ -33,12 +33,14 @@ interface WebhookView {
   updated?: string
 }
 
-/** = the server's DEFAULT_WAKE_WORDS: what switching to wake mode with no words fills in. */
+/** = the server's DEFAULT_WAKE_WORDS: what a new webhook, or switching to wake mode with no words, fills in. */
 const DEFAULT_WAKE_WORDS = ['mata']
 /** = MIN_ / MAX_ / DEFAULT_MIN_INTERVAL_SECONDS (message-webhook-core.ts). */
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 86_400
 const DEFAULT_INTERVAL = 300
+/** = DEFAULT_TRIGGER_MODE (message-webhook-core.ts). */
+const DEFAULT_MODE = 'wake'
 
 interface DeliveryView {
   id: string
@@ -69,7 +71,7 @@ const headerValue = ref('')
 const removeHeader = ref(false)
 const allowlistText = ref('')
 const enabled = ref(true)
-const triggerMode = ref<'all' | 'wake'>('all')
+const triggerMode = ref<'all' | 'wake'>(DEFAULT_MODE)
 const wakeWordsText = ref('')
 const mentionsMe = ref(true)
 const minIntervalSeconds = ref<number | string>(DEFAULT_INTERVAL)
@@ -122,8 +124,8 @@ function fillForm(w: WebhookView | null) {
   allowlistText.value = (w?.chatAllowlist ?? []).join('\n')
   // Unavailable: saves go out as off, the only kind the server accepts.
   enabled.value = available.value && (w?.enabled ?? true)
-  wakeWordsText.value = (w?.wakeWords ?? []).join('\n')
-  triggerMode.value = w?.triggerMode ?? 'all'
+  wakeWordsText.value = (w?.wakeWords ?? DEFAULT_WAKE_WORDS).join('\n')
+  triggerMode.value = w?.triggerMode ?? DEFAULT_MODE
   mentionsMe.value = w?.mentionsMe ?? true
   minIntervalSeconds.value = w?.minIntervalSeconds ?? DEFAULT_INTERVAL
 }
@@ -367,11 +369,11 @@ function close() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">
-                    Every new message
-                  </SelectItem>
                   <SelectItem value="wake">
                     Only when woken (wake word or mention)
+                  </SelectItem>
+                  <SelectItem value="all">
+                    Every new message
                   </SelectItem>
                 </SelectContent>
               </Select>
