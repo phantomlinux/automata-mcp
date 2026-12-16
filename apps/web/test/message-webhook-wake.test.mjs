@@ -1,4 +1,4 @@
-// Wake mode and pacing settings of outbound message webhooks — the pure half
+// What wakes, and pacing settings of outbound message webhooks — the pure half
 // (server/utils/message-webhook-core.ts): which messages trigger a notice,
 // wake-word matching, mentions of the account, the account's own messages,
 // and the settings' validation. Run with `pnpm test:webhooks`.
@@ -8,12 +8,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  ALL_MODE_ACCEPTS,
   bareJid,
   DEFAULT_MIN_INTERVAL_SECONDS,
   DEFAULT_WAKE_WORDS,
   DEBOUNCE_MS,
-  extractMessageHints,
   extractMessageItems,
   hintsFrom,
   MAX_MIN_INTERVAL_SECONDS,
@@ -44,8 +42,7 @@ const item = (message, key = {}, over = {}) => ({
 const upsert = data => ({ event: 'messages.upsert', instance: 'inst-1', data })
 const itemsOf = (...data) => extractMessageItems(upsert(data), NOW).items
 
-const wake = (words = ['mata'], mentionsMe = true) => ({ mode: 'wake', wakeWords: words, mentionsMe })
-const ALL = { mode: 'all', wakeWords: [], mentionsMe: true }
+const wake = (words = ['mata'], mentionsMe = true) => ({ wakeWords: words, mentionsMe })
 /** Whether one Evolution item triggers `trigger`, through the same steps enqueue takes. */
 function triggers(raw, trigger, opts = {}) {
   const [i] = itemsOf(raw)
@@ -206,11 +203,10 @@ test('mentions off, or own ids unknown: a mention does not wake', () => {
   assert.equal(triggers(mentioning([OWN_LID]), wake([], true), { own: undefined }), false)
 })
 
-test('needsOwnJids: only wake + mentionsMe + someone else\'s message with mentions', () => {
+test('needsOwnJids: only mentionsMe + someone else\'s message with mentions', () => {
   const withMention = [{ fromMe: false, mentioned: [OWN_LID] }]
   assert.equal(needsOwnJids(wake(), withMention), true)
   assert.equal(needsOwnJids(wake(['x'], false), withMention), false)
-  assert.equal(needsOwnJids(ALL, withMention), false)
   assert.equal(needsOwnJids(wake(), [{ fromMe: true, mentioned: [OWN_LID] }]), false)
   assert.equal(needsOwnJids(wake(), [{ fromMe: false, mentioned: [] }]), false)
 })
@@ -227,15 +223,9 @@ test('fromMe: counts with a wake word, never by mention, never when the app sent
     'the bot\'s own reply naming the bot')
 })
 
-test('all mode is unchanged: every received message, never fromMe, text ignored', () => {
-  assert.equal(triggers(item({ conversation: 'hello' }), ALL), true)
-  assert.equal(triggers(item({ imageMessage: {} }), ALL), true)
-  assert.equal(triggers(item({ conversation: 'mata' }, { fromMe: true }), ALL), false)
-  const raw = [item({ conversation: 'a' }), item({ conversation: 'b' }, { fromMe: true }), item({ conversation: 'c' }, { remoteJid: GROUP })]
-  const viaItems = hintsFrom(itemsOf(...raw), i => messageTriggers(i, ALL, () => false, undefined))
-  assert.deepEqual(viaItems, extractMessageHints(upsert(raw), NOW).hints, 'all mode = the extractor as before')
-  assert.deepEqual(viaItems, hintsFrom(itemsOf(...raw), ALL_MODE_ACCEPTS))
-  assert.deepEqual(viaItems.map(h => [h.chatJid, h.count]), [[CHAT, 1], [GROUP, 1]])
+test('a message that does not call the bot never counts', () => {
+  assert.equal(triggers(item({ conversation: 'hello' }), wake()), false)
+  assert.equal(triggers(item({ imageMessage: {} }), wake()), false)
 })
 
 // ── counts ──────────────────────────────────────────────────────────────────

@@ -1,7 +1,9 @@
 # Message webhooks
 
-A WhatsApp connector token can have a **webhook**: when new messages arrive in a
-chat the token can read, Automata POSTs a short notice to an address you choose.
+A WhatsApp connector token can have a **webhook**: when a message in a chat the
+token can read **calls your bot** — by a wake word such as its name, or an
+@mention — Automata POSTs a short notice to an address you choose. Ordinary chat
+sends nothing.
 The notice says *which chat*, *how many* and *since when* — never what anyone
 wrote. Whatever it wakes (an agent, a workflow) reads the messages itself,
 through `read-messages`, with the same token.
@@ -73,28 +75,20 @@ notified for both. The notice names the chat the messages are under.
 
 **Confirmed before it is sent.** Evolution's notification to Automata is
 unsigned, so it is treated as a hint too: before every POST, Automata checks
-the connection's message database for a received message (not one the account
-sent) in that chat stamped at or after the notice's `since` (1 s slack). None →
-the notice is **dropped** with *no new message in the chat since <time>; hint
-not confirmed*. Delivery is at least 10 s after Evolution reported the message,
+the connection's message database for a message in that chat, stamped at or
+after the notice's `since` (1 s slack), that itself triggers the webhook under
+its current settings — contains a wake word, or mentions the account — and is
+not one Automata sent. None → the notice is **dropped** with *no triggering
+message (wake word or mention) in the chat since <time>; hint not confirmed*.
+The check reads forward from `since` until it finds one, through at most 5,000
+stored messages. Delivery is at least 10 s after Evolution reported the message,
 which it does after storing it, so a miss is a real miss. A connection without
 a message database (see [WhatsApp connections](whatsapp.md)) can't confirm
 anything: its notices are dropped with *message database not available*. A
 database error or timeout is retried like a failed POST.
 
-In **wake mode** (see "Wake mode") the check is stricter: one of the chat's
-stored messages since `since` must itself trigger the webhook under its
-current settings — contain a wake word, or mention the account — and not be
-one Automata sent. Otherwise the notice is dropped with *no triggering message
-(wake word or mention) in the chat since <time>; hint not confirmed*. The check
-reads forward from `since` until it finds one, through at most 5,000 stored
-messages.
-
-**Not re-checked:** what the message says in all mode (nothing about content
-is read or sent), whether it was deleted for everyone since, which kind of row confirmed it
-(any received row in the chat counts, a reaction included — reactions and
-other control records are filtered when Evolution reports them, not again
-here), and whether the agent has already read it.
+**Not re-checked:** whether the message was deleted for everyone since, and
+whether the agent has already read it.
 
 ## Setting it up
 
@@ -116,15 +110,10 @@ has **Webhook** in its row:
   number matches the list through either id — but only where the connection's
   own message database links the two (the same links `read-messages` merges
   on), looked up at delivery; the notification's payload never decides it.
-- **Notify on** — **Only when woken** (the default for a new webhook; wake
-  mode: a wake word or a mention of the account, see "Wake mode") or **Every
-  new message**, which wakes the receiver on ordinary chat too. Webhooks saved
-  earlier keep their mode.
-- **Wake words** (wake mode) — usually your bot's name. One per line, up to
-  20, each 1–40 characters. A new webhook, or switching to wake mode with none
-  entered, fills in `mata`; change it to your bot's name or remove it.
-- **Also when someone @mentions this WhatsApp account** (wake mode, on by
-  default).
+- **Wake words** — usually your bot's name. One per line, up to 20, each 1–40
+  characters. A new webhook starts with `mata`; change it to your bot's name or
+  remove it. See "What wakes it".
+- **Also when someone @mentions this WhatsApp account** (on by default).
 - **Minimum interval (seconds)** — at most one notice **per chat** this often
   (each chat has its own interval; it is not a limit on the webhook as a
   whole). `300` (5 minutes) for a new webhook; `10` = only the normal 10-second
@@ -158,7 +147,6 @@ curl -X PUT https://automata.example.com/api/tokens/<token id>/webhook \
     "authHeader": { "name": "Authorization", "value": "Bearer <key>" },
     "chatAllowlist": ["5511999999999@s.whatsapp.net"],
     "enabled": true,
-    "triggerMode": "wake",
     "wakeWords": ["mata"],
     "mentionsMe": true,
     "minIntervalSeconds": 900
@@ -188,13 +176,13 @@ a new webhook gets the defaults):
 
 | Field | Values | Default |
 |---|---|---|
-| `triggerMode` | `"all"` or `"wake"` | `"wake"` |
-| `wakeWords` | up to 20 strings, 1–40 characters each; `[]` = none (mentions only) | `["mata"]` in wake mode (a new webhook, or switching to `"wake"`, with none given or stored); `[]` in all mode |
+| `wakeWords` | up to 20 strings, 1–40 characters each; `[]` = none (mentions only) | `["mata"]` |
 | `mentionsMe` | boolean | `true` |
 | `minIntervalSeconds` | whole seconds, 10–86400 | `300` |
 
-Wake mode with no wake words and `mentionsMe: false` would never send
-anything, and is refused (422).
+No wake words and `mentionsMe: false` would never send anything, and is refused
+(422). `triggerMode` is gone: `"wake"` is still accepted and changes nothing,
+`"all"` (every message) is refused.
 
 Refusals: 403 for someone who doesn't manage the connection, 404 for a token
 they can't see, 409 for turning a webhook on without `NUXT_WEBHOOK_SECRET`,
@@ -202,7 +190,7 @@ they can't see, 409 for turning a webhook on without `NUXT_WEBHOOK_SECRET`,
 an organization or connection at its limit (see "Limits"), a non-WhatsApp
 connection, a refused address, a bad header name (`Content-Type`, `Host`,
 `webhook-*`, `User-Agent` and hop-by-hop headers are ours), a malformed chat
-id, a bad wake word or interval, or wake mode with nothing that could trigger it.
+id, a bad wake word or interval, or nothing that could trigger it.
 
 ### Token rotation
 
@@ -258,19 +246,16 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   "until": "2026-12-09T10:13:09.000Z",
   "count": 3,
   "timestamp": 1765280000,
-  "hint": "New WhatsApp messages arrived in this chat. Call read-messages with jid set to chatJid (and since, to read only the new ones) using the same connector token. This notification carries no message content."
+  "hint": "A message in this WhatsApp chat called for you: it contains one of your wake words or mentions this account. Call read-messages with jid set to chatJid, using the same connector token, and leave since out: it is only the time of the first message that called for you, and the messages before that one are usually its context. Read further pages until you have both. This notification carries no message content."
 }
 ```
 
 - `chatJid` is the literal chat id — pass it unchanged as `read-messages`' `jid`
   (never strip `@lid`; see [WhatsApp connections](whatsapp.md)).
-- `since` / `until` = the oldest and newest message the notice covers;
-  `count` = how many. Read with `since` to get just the new ones — except in
-  wake mode, where they cover only the messages that woke the bot: leave
-  `since` out there, or you miss what was written before the call.
-- `hint` is one of two fixed texts. The one above is for **Every new message**;
-  in wake mode it tells the agent to leave `since` out and read the messages
-  before the call too.
+- `since` / `until` = the oldest and newest message that **woke** the bot;
+  `count` = how many did. Leave `since` out when reading, or you miss what was
+  written before the call.
+- `hint` is fixed text saying the same.
 - `webhook-id` = `eventId`, the same on every retry of one notice. You may
   receive one notice more than once (see "Running several replicas"):
   **deduplicate on `webhook-id`**.
@@ -324,8 +309,8 @@ From Evolution's `messages.upsert` only. Skipped:
 
 - **History import** (`messages.set`, at pairing) — a phone's past is not news.
 - **Your own messages** (`fromMe`) — including the agent's replies, which would
-  otherwise wake it again. In wake mode, one exception: your own message
-  containing a wake word counts (see "Wake mode").
+  otherwise wake it again. One exception: a message you send yourself that
+  contains a wake word counts (see "What wakes it").
 - **Status updates, broadcast lists, channels** (`status@broadcast`,
   `…@broadcast`, `…@newsletter`).
 - **Control records** — deletions, edits' bookkeeping, reactions, key
@@ -333,10 +318,9 @@ From Evolution's `messages.upsert` only. Skipped:
   `senderKeyDistributionMessage`) — what `read-messages` drops anyway.
 - **Messages stamped more than 24 hours ago** — replays, not news.
 
-## Wake mode
+## What wakes it
 
-With **Notify on: Only when woken** (`triggerMode: "wake"`), a message counts
-toward a notice only if:
+A message counts toward a notice only if:
 
 - **its text contains a wake word** — the text of an ordinary or formatted
   message, or the caption of an image or video (also inside disappearing,
@@ -378,8 +362,8 @@ People usually write the context first and call the bot last, so when woken the
 agent should read the chat with `read-messages` **without** `since`; the
 notice's `hint` says so.
 
-Wake mode needs the connection's message database — without one every
-notice is dropped (*message database not available*), as in all mode.
+It needs the connection's message database — without one every notice is
+dropped (*message database not available*).
 
 **Not read for wake words** (by decision): document captions and file names,
 polls and their options, contacts, locations, stickers, voice notes, and the
@@ -543,8 +527,8 @@ chats the token reaches.
 The **Webhook** dialog lists the 50 newest notices: when, which chat, how many
 messages, status (`pending`, `delivering`, `delivered`, `failed`, `dropped`),
 attempts, the last HTTP status and error. A `dropped` notice says why (token
-revoked, chat out of scope, webhook off, no new message in the chat (hint not
-confirmed), message database not available, held 24 h without
+revoked, chat out of scope, webhook off, no triggering message in the chat (hint
+not confirmed), message database not available, held 24 h without
 `NUXT_WEBHOOK_SECRET`, …).
 
 The error column holds fixed texts — `could not be reached (connection
@@ -592,7 +576,7 @@ the host, as they do for every connection kind.
 ## Wake a Grok Bot webhook trigger
 
 Grok Bot can start an agent run when a URL is called. To have it look at
-WhatsApp whenever someone writes:
+WhatsApp whenever someone calls it:
 
 1. In Grok Bot, create a **webhook trigger** for the agent and copy its URL and
    key.
@@ -604,9 +588,8 @@ WhatsApp whenever someone writes:
    - **Auth header name** = `Authorization`, **value** = `Bearer <key>`;
    - optionally **Chats**, to be woken for only some of the chats the token can
      read;
-   - **recommended for a chat bot: Notify on = Only when woken**, **Wake
-     words** = the bot's name (the name people call it by in the chat; `mata`
-     is only the fallback default), mentions on, and **Minimum interval =
+   - **Wake words** = the bot's name (the name people call it by in the chat;
+     `mata` is only the default), mentions on, and **Minimum interval =
      900** (15 minutes). The bot then runs only when someone addresses it, and
      at most once per chat every 15 minutes; messages in between are combined
      into the next notice.
@@ -616,15 +599,13 @@ WhatsApp whenever someone writes:
    call `read-messages` with `jid` = the payload's `chatJid` and `limit` = 50,
    without `since`. Find the latest message that calls you; the messages before
    it, back to your last reply, are its context. Read the next page if the
-   context starts earlier. Then do what it asks and reply once.* (With **Every
-   new message** instead of wake mode, pass `since` = the payload's `since`.)
+   context starts earlier. Then do what it asks and reply once.*
 5. **Deduplicate on `webhook-id`.** A notice can arrive more than once (a retry
    after a timeout that did reach you, or a replica taking over). If the
    trigger can't drop repeats itself, tell the agent to ignore a run whose
    `eventId` it has already handled — or at least to check what it already
    answered before replying, so one notice never gets two replies.
 
-Replies the agent sends through `send-text-message` don't wake it again — in
-all mode the account's own messages are never notified, and in wake mode
+Replies the agent sends through `send-text-message` don't wake it again:
 messages sent through Automata never count, even when they contain the bot's
 name.

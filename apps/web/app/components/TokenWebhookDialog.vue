@@ -25,7 +25,6 @@ interface WebhookView {
   authHeaderSet: boolean
   chatAllowlist: string[] | null
   enabled: boolean
-  triggerMode: 'all' | 'wake'
   wakeWords: string[]
   mentionsMe: boolean
   minIntervalSeconds: number
@@ -33,14 +32,12 @@ interface WebhookView {
   updated?: string
 }
 
-/** = the server's DEFAULT_WAKE_WORDS: what a new webhook, or switching to wake mode with no words, fills in. */
+/** = the server's DEFAULT_WAKE_WORDS: what a new webhook starts with. */
 const DEFAULT_WAKE_WORDS = ['mata']
 /** = MIN_ / MAX_ / DEFAULT_MIN_INTERVAL_SECONDS (message-webhook-core.ts). */
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 86_400
 const DEFAULT_INTERVAL = 300
-/** = DEFAULT_TRIGGER_MODE (message-webhook-core.ts). */
-const DEFAULT_MODE = 'wake'
 
 interface DeliveryView {
   id: string
@@ -71,23 +68,9 @@ const headerValue = ref('')
 const removeHeader = ref(false)
 const allowlistText = ref('')
 const enabled = ref(true)
-const triggerMode = ref<'all' | 'wake'>(DEFAULT_MODE)
 const wakeWordsText = ref('')
 const mentionsMe = ref(true)
 const minIntervalSeconds = ref<number | string>(DEFAULT_INTERVAL)
-
-/**
- * The user switching the mode (not fillForm, which may load a mentions-only
- * wake webhook): switching to wake mode with no words fills in the default,
- * shown so it can be changed or removed.
- */
-function chooseTriggerMode(value: unknown) {
-  const mode = value === 'wake' ? 'wake' : 'all'
-  if (mode === 'wake' && triggerMode.value === 'all' && !wakeWordsText.value.trim()) {
-    wakeWordsText.value = DEFAULT_WAKE_WORDS.join('\n')
-  }
-  triggerMode.value = mode
-}
 
 /** One word or phrase per line (commas also split). */
 function wakeWordsToSubmit(): string[] {
@@ -99,9 +82,9 @@ const intervalValid = computed(() => {
   return Number.isInteger(n) && n >= MIN_INTERVAL && n <= MAX_INTERVAL
 })
 
-/** Mirrors the server's refusal: wake mode with neither words nor mentions would never send. */
+/** Mirrors the server's refusal: with neither words nor mentions it would never send. */
 const wakeNeverTriggers = computed(() =>
-  triggerMode.value === 'wake' && wakeWordsToSubmit().length === 0 && !mentionsMe.value)
+  wakeWordsToSubmit().length === 0 && !mentionsMe.value)
 
 function describeInterval(seconds: number): string {
   if (seconds <= MIN_INTERVAL) return 'no extra spacing (messages within 10 s are combined)'
@@ -125,7 +108,6 @@ function fillForm(w: WebhookView | null) {
   // Unavailable: saves go out as off, the only kind the server accepts.
   enabled.value = available.value && (w?.enabled ?? true)
   wakeWordsText.value = (w?.wakeWords ?? DEFAULT_WAKE_WORDS).join('\n')
-  triggerMode.value = w?.triggerMode ?? DEFAULT_MODE
   mentionsMe.value = w?.mentionsMe ?? true
   minIntervalSeconds.value = w?.minIntervalSeconds ?? DEFAULT_INTERVAL
 }
@@ -203,7 +185,6 @@ async function save(rotateSecret = false) {
             authHeader: headerToSubmit(),
             chatAllowlist: allowlistToSubmit(),
             enabled: enabled.value,
-            triggerMode: triggerMode.value,
             wakeWords: wakeWordsToSubmit(),
             mentionsMe: mentionsMe.value,
             minIntervalSeconds: Number(minIntervalSeconds.value),
@@ -266,10 +247,10 @@ function close() {
       <DialogHeader class="shrink-0">
         <DialogTitle>Webhook for “{{ label }}”</DialogTitle>
         <DialogDescription>
-          When new messages arrive in a chat this token can read, Automata POSTs
-          a short notice to this address — which chat, how many, since when. It
-          carries no message content: whatever it wakes reads the messages with
-          this token.
+          When a message in a chat this token can read calls your bot — by a wake
+          word or an @mention — Automata POSTs a short notice to this address:
+          which chat, how many, since when. It carries no message content:
+          whatever it wakes reads the messages with this token.
         </DialogDescription>
       </DialogHeader>
 
@@ -363,64 +344,36 @@ function close() {
             </div>
 
             <div class="space-y-2">
-              <Label for="webhook-trigger">Notify on</Label>
-              <Select :model-value="triggerMode" @update:model-value="chooseTriggerMode">
-                <SelectTrigger id="webhook-trigger" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="wake">
-                    Only when woken (wake word or mention)
-                  </SelectItem>
-                  <SelectItem value="all">
-                    Every new message
-                  </SelectItem>
-                </SelectContent>
-              </Select>
+              <Label for="webhook-wake-words">Wake words</Label>
+              <textarea
+                id="webhook-wake-words"
+                v-model="wakeWordsText"
+                rows="3"
+                spellcheck="false"
+                placeholder="Usually your bot's name"
+                class="w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+              />
               <p class="text-xs text-muted-foreground">
-                <template v-if="triggerMode === 'all'">
-                  Every message someone else sends counts; your own never do.
-                </template>
-                <template v-else>
-                  Only messages containing a wake word (as a whole word, any
-                  case — your own messages too, so you can wake it from your
-                  phone, but never messages sent through Automata), or mentioning this
-                  account, count. Others don't queue anything.
-                </template>
+                Usually your bot's name. One per line, up to 20, each at most
+                40 characters. Matched as a whole word, any case (Chinese,
+                Japanese, Korean or Thai words anywhere in the text) — in your
+                own messages too, but never in ones sent through Automata.
+                Other messages don't send anything.
               </p>
             </div>
-
-            <template v-if="triggerMode === 'wake'">
-              <div class="space-y-2">
-                <Label for="webhook-wake-words">Wake words</Label>
-                <textarea
-                  id="webhook-wake-words"
-                  v-model="wakeWordsText"
-                  rows="3"
-                  spellcheck="false"
-                  placeholder="Usually your bot's name"
-                  class="w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-                />
-                <p class="text-xs text-muted-foreground">
-                  Usually your bot's name. One per line, up to 20, each at most
-                  40 characters. Chinese, Japanese, Korean or Thai words match
-                  anywhere in the text.
-                </p>
-              </div>
-              <div class="flex items-start gap-2">
-                <Checkbox
-                  id="webhook-mentions-me"
-                  :model-value="mentionsMe"
-                  @update:model-value="value => mentionsMe = value === true"
-                />
-                <Label for="webhook-mentions-me" class="font-normal">
-                  Also when someone @mentions this WhatsApp account
-                </Label>
-              </div>
-              <p v-if="wakeNeverTriggers" class="text-xs text-destructive">
-                With no wake word and mentions off, nothing would ever be sent.
-              </p>
-            </template>
+            <div class="flex items-start gap-2">
+              <Checkbox
+                id="webhook-mentions-me"
+                :model-value="mentionsMe"
+                @update:model-value="value => mentionsMe = value === true"
+              />
+              <Label for="webhook-mentions-me" class="font-normal">
+                Also when someone @mentions this WhatsApp account
+              </Label>
+            </div>
+            <p v-if="wakeNeverTriggers" class="text-xs text-destructive">
+              With no wake word and mentions off, nothing would ever be sent.
+            </p>
 
             <div class="space-y-2">
               <Label for="webhook-interval">Minimum interval (seconds)</Label>
@@ -480,12 +433,7 @@ function close() {
               </p>
               <p class="text-muted-foreground">
                 Notify on:
-                <template v-if="webhook.triggerMode === 'wake'">
-                  wake words ({{ webhook.wakeWords.length ? webhook.wakeWords.join(', ') : 'none' }}){{ webhook.mentionsMe ? ' or mentions of this account' : '' }}
-                </template>
-                <template v-else>
-                  every new message
-                </template>
+                wake words ({{ webhook.wakeWords.length ? webhook.wakeWords.join(', ') : 'none' }}){{ webhook.mentionsMe ? ' or mentions of this account' : '' }}
               </p>
               <p class="text-muted-foreground">
                 Minimum interval: {{ describeInterval(webhook.minIntervalSeconds) }}

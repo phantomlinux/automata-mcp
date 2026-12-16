@@ -68,7 +68,7 @@ export default defineEventHandler(async (event) => {
 
   // New messages: queue hints, ack. The instance name is matched against
   // WhatsApp rows with a webhook on, so a foreign name queues nothing.
-  // Items carry text and mentions for wake mode, in memory only: never stored,
+  // Items carry text and mentions for the trigger, in memory only: never stored,
   // logged or forwarded (the queued row holds chat, times and a count).
   let messages: ReturnType<typeof extractMessageItems>
   try {

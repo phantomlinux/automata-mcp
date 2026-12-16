@@ -553,50 +553,8 @@ export async function readLastInbound(instance: AppInstance): Promise<LastInboun
   }
 }
 
-/** Statement timeout of `hasInboundSince`: a check before one webhook POST, not a read anyone waits on. */
-const INBOUND_SINCE_TIMEOUT_MS = 5_000
-
-/**
- * Whether any of `jids` holds a received message (`fromMe` not true) stamped
- * at or after `sinceSec` — a message webhook's live read (#381): Evolution's
- * `messages.upsert` is unsigned, so a hint goes out only once this account's
- * own rows confirm it.
- *
- * `jids` empty = false, never account-wide. WhatsApp's own timestamp, as
- * everywhere here. Served by the per-chat index (`message_instance_chat_ts_idx`)
- * or `message_instance_ts_idx`; without either it is a filter over the
- * account's rows, bounded by its own timeout.
- *
- * Bounded twice: `statement_timeout` in a read-only transaction, and `signal`,
- * which sends a CancelRequest. Raw driver errors (and the shared slot's 429) —
- * the caller retries on any of them.
- */
-export async function hasInboundSince(
-  instance: AppInstance,
-  jids: readonly string[],
-  sinceSec: number,
-  signal: AbortSignal,
-): Promise<boolean> {
-  if (jids.length === 0) return false
-  const { query } = await evolutionDbFor(instance)
-  const instanceId = await resolveEvolutionInstanceId(instance)
-  signal.throwIfAborted()
-
-  const [row] = await query(sql => sql.begin('read only', async (tx) => {
-    await tx`SELECT set_config('statement_timeout', ${String(INBOUND_SINCE_TIMEOUT_MS)}, true)`
-    const statement = tx<Array<{ found: boolean }>>`
-      SELECT EXISTS (
-        SELECT 1 FROM "Message" m
-        WHERE m."instanceId" = ${instanceId}
-          AND m.key->>'remoteJid' = ANY(${[...jids]}::text[])
-          AND m."messageTimestamp" >= ${Math.floor(sinceSec)}
-          AND (m.key->>'fromMe') IS DISTINCT FROM 'true'
-      ) AS found
-    `
-    return await cancelledOn(statement, signal)
-  }))
-  return row?.found === true
-}
+/** Statement timeout of `readChatMessagesSince`: a check before one webhook POST, not a read anyone waits on. */
+const WAKE_CHECK_TIMEOUT_MS = 5_000
 
 /** Run `statement`, cancelling it in Postgres when `signal` aborts: the caller has stopped waiting. */
 async function cancelledOn<T>(statement: PromiseLike<T> & { cancel(): void }, signal: AbortSignal): Promise<T> {
@@ -640,9 +598,9 @@ export interface WakeCheckCursor { at: number, key: string }
  * `caption` and `mentionedJid` in their original places, so the caller's
  * `textAndMentions` still decides what counts.
  *
- * Same bounds as `hasInboundSince` (read-only, statement timeout, cancelled on
- * `signal`); the text is the caller's to inspect and drop — never stored or
- * logged. Raw driver errors: the caller retries on any of them.
+ * Bounded twice: `statement_timeout` in a read-only transaction, and `signal`,
+ * which sends a CancelRequest. The text is the caller's to inspect and drop —
+ * never stored or logged. Raw driver errors: the caller retries on any of them.
  */
 export async function readChatMessagesSince(
   instance: AppInstance,
@@ -657,7 +615,7 @@ export async function readChatMessagesSince(
   const from = after ?? { at: Math.floor(sinceSec), key: '' }
 
   return await query(sql => sql.begin('read only', async (tx) => {
-    await tx`SELECT set_config('statement_timeout', ${String(INBOUND_SINCE_TIMEOUT_MS)}, true)`
+    await tx`SELECT set_config('statement_timeout', ${String(WAKE_CHECK_TIMEOUT_MS)}, true)`
     // Copies of one message may disagree about who sent it (header): both are then looked at.
     const ord = tx`(coalesce(m.key->>'id', m.id) || '|' || coalesce(m.key->>'fromMe', ''))`
     const statement = tx<WakeCheckRow[]>`
@@ -716,7 +674,7 @@ const OWN_LID_TIMEOUT_MS = 3_000
  * WhatsApp stored its LID — `key.participant` of a `fromMe` row in a
  * LID-addressed group, `key.participantAlt` in a phone-addressed one (the same
  * either-field rule as `senderOf`) — or
- * `undefined` when none is found (or found in time). For wake mode's
+ * `undefined` when none is found (or found in time). For a webhook's
  * "mentions me": in LID groups a mention names the LID, not the number.
  * Cancelled on `signal`: it holds the account's slot on the shared pool.
  * Raw driver errors.

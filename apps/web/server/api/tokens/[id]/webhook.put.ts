@@ -10,9 +10,9 @@ const body = z.object({
   /** Absent keeps the stored list; `null` = every chat the token reaches. */
   chatAllowlist: z.array(z.string().max(200)).max(200).nullable().optional(),
   enabled: z.boolean().optional(),
-  /** Absent keeps the stored value (for a new one: 'wake', ["mata"], true, 300). */
-  triggerMode: z.enum(['all', 'wake']).optional(),
-  /** Shape only here; length, count and characters are checked by validateWakeWords (422 naming the word). */
+  /** The only trigger there is; still accepted so that asking for the removed 'all' is refused, not ignored. */
+  triggerMode: z.literal('wake').optional(),
+  /** Absent keeps the stored value (for a new one: ["mata"]; below, true and 300). Shape only here; length, count and characters are checked by validateWakeWords (422 naming the word). */
   wakeWords: z.array(z.string().max(200)).max(100).optional(),
   mentionsMe: z.boolean().optional(),
   minIntervalSeconds: z.number().int().min(10).max(86_400).optional(),
@@ -39,5 +39,6 @@ export default defineEventHandler(async (event) => {
 
   // Refuses dead tokens and saves over the caps itself (it knows whether the
   // save leaves the webhook on).
-  return await upsertMessageWebhook(token, parsed, actor.user.id)
+  const { triggerMode: _, ...input } = parsed
+  return await upsertMessageWebhook(token, input, actor.user.id)
 })

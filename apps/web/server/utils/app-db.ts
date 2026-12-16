@@ -546,9 +546,7 @@ export interface AppMessageWebhook {
   /** Absent (NULL) = every chat the token reaches; a list only narrows. */
   chat_allowlist?: unknown
   enabled: boolean
-  /** 'all' (every received message) or 'wake' (wake words / mentions only). */
-  trigger_mode: 'all' | 'wake'
-  /** jsonb array of strings; used in 'wake' mode. */
+  /** jsonb array of strings. */
   wake_words: unknown
   mentions_me: boolean
   /** Spacing between a chat's notices, seconds (10 = the coalescing window). */

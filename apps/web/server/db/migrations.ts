@@ -1177,4 +1177,17 @@ export const APP_MIGRATIONS: AppMigration[] = [
       CREATE INDEX message_webhook_own_sends_at ON app.message_webhook_own_sends (at);
     `,
   },
+  {
+    name: '0036_message_webhook_wake_only',
+    sql: /* sql */ `
+      -- Every-message mode is gone: a webhook counts only wake words and
+      -- mentions (docs/webhooks.md "What wakes it"). One that was in that mode
+      -- becomes a waking one, with the default word if it had none. The column
+      -- stays, unread, so a build from before this one can still save.
+      UPDATE app.message_webhooks SET wake_words = '["mata"]'::jsonb
+      WHERE trigger_mode = 'all' AND wake_words = '[]'::jsonb;
+      UPDATE app.message_webhooks SET trigger_mode = 'wake' WHERE trigger_mode = 'all';
+      ALTER TABLE app.message_webhooks ALTER COLUMN trigger_mode SET DEFAULT 'wake';
+    `,
+  },
 ]

@@ -18,12 +18,12 @@
 //                                    chat indexes and its 30-min cache; the real
 //                                    `linkedJidOf` still interprets the result)
 //      plus `override[name]`, a per-test replacement of any auto-import (e.g. a
-//      guard that never resolves, a message-DB read that throws). Empty = real.
+//      guard that never resolves, a database that never answers). Empty = real.
 //
 // Everything else is real: app-db's pool + migrations, mcp-auth's
 // authorizeToken, entitlements, mcp-scope, net-guard (allowPrivateTargets on in
 // `config`; its own-infrastructure check stays on), evolution-db's
-// hasInboundSince over the test DB's `public."Message"`, deadline.ts.
+// readChatMessagesSince over the test DB's `public."Message"`, deadline.ts.
 
 import { register } from 'node:module'
 import { readFileSync } from 'node:fs'

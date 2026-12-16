@@ -15,7 +15,6 @@ import {
   DEBOUNCE_MS,
   DEFAULT_ENABLED_WEBHOOKS_PER_CONNECTION,
   DEFAULT_MIN_INTERVAL_SECONDS,
-  DEFAULT_TRIGGER_MODE,
   DEFAULT_WAKE_WORDS,
   DEFAULT_WEBHOOKS_PER_ORG,
   DELIVERY_DEADLINE_MS,
@@ -43,8 +42,6 @@ import {
   retryOnDeadlock,
   signWebhook,
   textAndMentions,
-  TRIGGER_MODES,
-  type TriggerMode,
   validateHeaderName,
   validateWakeWords,
   validMinInterval,
@@ -65,9 +62,8 @@ import {
  * per-process worker claims due rows under a lease, claims serialized across
  * replicas by an advisory lock (which is also where the rate caps are spent).
  *
- * **Per webhook, which messages count and how often** (migration 0035): in
- * `wake` mode only a wake word or a mention of the account triggers (text read
- * in memory at enqueue, again from the message DB at delivery, stored and
+ * **Per webhook, which messages count and how often** (migration 0035):
+ * only a wake word or a mention of the account triggers (text read in memory at enqueue, again from the message DB at delivery, stored and
  * logged nowhere); `min_interval_seconds` spaces a chat's notices, enforced at
  * enqueue (due_at) and at the claim (under its lock).
  *
@@ -75,8 +71,8 @@ import {
  * ours carries no content. Before every POST the token is authorized again
  * (`authorizeToken`, the decision `resolveMcpAuth` makes), then the limit
  * refusal, `read-messages` in its tool scope, the literal chat in its chat
- * scope and the allowlist; then the message DB must hold a received message in
- * that chat since the event's first (wake mode: a triggering one). Any failure
+ * scope and the allowlist; then the message DB must hold a triggering message
+ * in that chat since the event's first. Any failure
  * = `dropped`, nothing sent.
  *
  * **The receiver is a user-chosen address:** `assertPublicUrl` at save and at
@@ -145,8 +141,6 @@ export interface PublicMessageWebhook {
   /** `null` = every chat the token reaches. */
   chatAllowlist: string[] | null
   enabled: boolean
-  /** 'all' = every received message counts; 'wake' = wake words / mentions only. */
-  triggerMode: TriggerMode
   wakeWords: string[]
   mentionsMe: boolean
   /** A chat's notices are at least this far apart (seconds; 10 = coalescing only). */
@@ -163,8 +157,7 @@ export interface MessageWebhookInput {
   chatAllowlist?: string[] | null
   /** `undefined` keeps the stored switch (on, for a new webhook). */
   enabled?: boolean
-  /** `undefined` keeps the stored value (defaults for a new webhook) — same for the next three. */
-  triggerMode?: TriggerMode
+  /** `undefined` keeps the stored value (defaults for a new webhook) — same for the next two. */
   wakeWords?: string[]
   mentionsMe?: boolean
   minIntervalSeconds?: number
@@ -182,8 +175,8 @@ function wakeWordsOf(value: unknown): string[] {
 }
 
 /** The stored trigger settings, as the matcher takes them. */
-export function triggerOf(row: Pick<AppMessageWebhook, 'trigger_mode' | 'wake_words' | 'mentions_me'>): WebhookTrigger {
-  return { mode: row.trigger_mode, wakeWords: wakeWordsOf(row.wake_words), mentionsMe: row.mentions_me }
+export function triggerOf(row: Pick<AppMessageWebhook, 'wake_words' | 'mentions_me'>): WebhookTrigger {
+  return { wakeWords: wakeWordsOf(row.wake_words), mentionsMe: row.mentions_me }
 }
 
 export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
@@ -193,7 +186,6 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
     authHeaderSet: row.auth_header_name !== '' && row.auth_header_value !== '',
     chatAllowlist: allowlistOf(row.chat_allowlist),
     enabled: row.enabled,
-    triggerMode: row.trigger_mode,
     wakeWords: wakeWordsOf(row.wake_words),
     mentionsMe: row.mentions_me,
     minIntervalSeconds: row.min_interval_seconds,
@@ -205,17 +197,14 @@ export function toPublicWebhook(row: AppMessageWebhook): PublicMessageWebhook {
 /**
  * The trigger and pacing a save leaves stored, from the input over what is
  * stored, or the defaults for a new webhook.
- * Starting in or switching to wake mode with no words given and none stored uses
- * `DEFAULT_WAKE_WORDS`; an explicit empty list stays empty (mentions only).
- * Wake mode that could never trigger — no words, mentions off — is refused.
+ * A new webhook with no words given uses `DEFAULT_WAKE_WORDS`; an explicit
+ * empty list stays empty (mentions only). One that could never trigger — no
+ * words, mentions off — is refused.
  */
 export function resolveTriggerSettings(
-  input: Pick<MessageWebhookInput, 'triggerMode' | 'wakeWords' | 'mentionsMe' | 'minIntervalSeconds'>,
-  stored: Pick<AppMessageWebhook, 'trigger_mode' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> | undefined,
-): { triggerMode: TriggerMode, wakeWords: string[], mentionsMe: boolean, minIntervalSeconds: number } {
-  const triggerMode = input.triggerMode ?? stored?.trigger_mode ?? DEFAULT_TRIGGER_MODE
-  if (!TRIGGER_MODES.includes(triggerMode)) invalid('Trigger: choose "all" or "wake".')
-
+  input: Pick<MessageWebhookInput, 'wakeWords' | 'mentionsMe' | 'minIntervalSeconds'>,
+  stored: Pick<AppMessageWebhook, 'wake_words' | 'mentions_me' | 'min_interval_seconds'> | undefined,
+): { wakeWords: string[], mentionsMe: boolean, minIntervalSeconds: number } {
   let wakeWords: string[]
   if (input.wakeWords !== undefined) {
     const checked = validateWakeWords(input.wakeWords)
@@ -223,22 +212,19 @@ export function resolveTriggerSettings(
     wakeWords = checked.words
   }
   else {
-    wakeWords = wakeWordsOf(stored?.wake_words)
-    if (triggerMode === 'wake' && wakeWords.length === 0 && stored?.trigger_mode !== 'wake') {
-      wakeWords = [...DEFAULT_WAKE_WORDS]
-    }
+    wakeWords = stored ? wakeWordsOf(stored.wake_words) : [...DEFAULT_WAKE_WORDS]
   }
 
   const mentionsMe = input.mentionsMe ?? stored?.mentions_me ?? true
-  if (triggerMode === 'wake' && wakeWords.length === 0 && !mentionsMe) {
-    invalid('Wake mode needs a wake word or "mentions of this account"; with neither nothing would ever be sent.')
+  if (wakeWords.length === 0 && !mentionsMe) {
+    invalid('A webhook needs a wake word or "mentions of this account"; with neither nothing would ever be sent.')
   }
 
   const minIntervalSeconds = input.minIntervalSeconds ?? stored?.min_interval_seconds ?? DEFAULT_MIN_INTERVAL_SECONDS
   if (!validMinInterval(minIntervalSeconds)) {
     invalid(`Minimum interval: whole seconds from ${MIN_MIN_INTERVAL_SECONDS} to ${MAX_MIN_INTERVAL_SECONDS}.`)
   }
-  return { triggerMode, wakeWords, mentionsMe, minIntervalSeconds }
+  return { wakeWords, mentionsMe, minIntervalSeconds }
 }
 
 /**
@@ -440,16 +426,15 @@ export async function upsertMessageWebhook(
     const [upserted] = await tx<(AppMessageWebhook & { inserted: boolean })[]>`
       INSERT INTO app.message_webhooks AS w
         (token_id, instance, url, auth_header_name, auth_header_value, signing_secret,
-         chat_allowlist, enabled, trigger_mode, wake_words, mentions_me, min_interval_seconds, created_by)
+         chat_allowlist, enabled, wake_words, mentions_me, min_interval_seconds, created_by)
       VALUES (
         ${token.id}, ${instance.id}, ${url}, ${header?.name ?? ''}, ${header?.value ?? ''}, ${secret},
         ${allowlist ?? null}, ${input.enabled ?? true},
-        ${trigger.triggerMode}, ${tx.json(trigger.wakeWords)}, ${trigger.mentionsMe}, ${trigger.minIntervalSeconds},
+        ${tx.json(trigger.wakeWords)}, ${trigger.mentionsMe}, ${trigger.minIntervalSeconds},
         ${actorId}
       )
       ON CONFLICT (token_id) DO UPDATE SET
         url = excluded.url,
-        trigger_mode = excluded.trigger_mode,
         wake_words = excluded.wake_words,
         mentions_me = excluded.mentions_me,
         min_interval_seconds = excluded.min_interval_seconds,
@@ -523,7 +508,7 @@ export async function listMessageWebhookEvents(tokenId: string, limit = 50): Pro
   `
 }
 
-// ── the account's own ids and sends (wake mode) ────────────────────────────
+// ── the account's own ids and sends ────────────────────────────────────────
 
 /** How long the account's own ids are kept per connection; a re-pair to another number shows within this. */
 const OWN_IDS_TTL_MS = 10 * 60_000
@@ -686,7 +671,7 @@ async function ownSendsAmong(sql: Db, instanceId: string, ids: readonly string[]
 
 // ── enqueue ────────────────────────────────────────────────────────────────
 
-interface EnqueueTarget extends Pick<AppMessageWebhook, 'token_id' | 'trigger_mode' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> {
+interface EnqueueTarget extends Pick<AppMessageWebhook, 'token_id' | 'wake_words' | 'mentions_me' | 'min_interval_seconds'> {
   instance_id: string
 }
 
@@ -717,7 +702,7 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
   try {
     sql = await appDb()
     targets = await sql<EnqueueTarget[]>`
-      SELECT w.token_id, w.trigger_mode, w.wake_words, w.mentions_me, w.min_interval_seconds, i.id AS instance_id
+      SELECT w.token_id, w.wake_words, w.mentions_me, w.min_interval_seconds, i.id AS instance_id
       FROM app.message_webhooks w
       JOIN app.instances i ON i.id = w.instance
       JOIN app.mcp_tokens t ON t.id = w.token_id
@@ -733,7 +718,7 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
   // Retries stay inside the route's wait; past it the hint is lost anyway.
   const deadline = Date.now() + ENQUEUE_DEADLINE_MS
 
-  // Read at most once per delivery, and only when some wake webhook needs it.
+  // Read at most once per delivery, and only when some webhook needs it.
   let own: { ids?: OwnIds, sent?: ReadonlySet<string> } | undefined
   const ownFacts = async (instanceId: string) => {
     if (own) return own
@@ -757,23 +742,12 @@ export async function enqueueMessageHints(instanceName: string, items: readonly 
   let touched = 0
   for (const target of targets) {
     const trigger = triggerOf(target)
-    let accepts: (item: MessageItem) => boolean
-    switch (trigger.mode) {
-      case 'all':
-        accepts = item => messageTriggers(item, trigger, () => false, undefined)
-        break
-      case 'wake': {
-        const facts = await ownFacts(target.instance_id)
-        const matchWord = wakeWordMatcher(trigger.wakeWords)
-        accepts = item => messageTriggers(
-          { ...item, sentByApp: item.fromMe && item.id !== undefined && facts.sent?.has(item.id) === true },
-          trigger, matchWord, facts.ids?.jids)
-          || mentionUndecided(item, trigger, facts.ids)
-        break
-      }
-      default:
-        assertNever(trigger.mode, 'trigger mode')
-    }
+    const facts = await ownFacts(target.instance_id)
+    const matchWord = wakeWordMatcher(trigger.wakeWords)
+    const accepts = (item: MessageItem) => messageTriggers(
+      { ...item, sentByApp: item.fromMe && item.id !== undefined && facts.sent?.has(item.id) === true },
+      trigger, matchWord, facts.ids?.jids)
+      || mentionUndecided(item, trigger, facts.ids)
     for (const hint of hintsFrom(items, accepts)) {
       try {
         touched += await insertHint(sql, target, hint, deadline)
@@ -968,7 +942,7 @@ async function refusalFor(
 const LIVE_READ_SLACK_S = 1
 
 /**
- * Live read: the event's chat holds a received message stamped at or after the
+ * Live read: the event's chat holds a triggering message stamped at or after the
  * event's first. Delivery is >= DEBOUNCE_MS after the upsert, so one miss is a
  * real miss. Reads only the event's own chat: refusalFor required it in scope,
  * and the partner's rows can't confirm a hint about it.
@@ -982,26 +956,15 @@ async function liveReadFinding(
   if (!canReadMessages(instance)) return { drop: MESSAGE_DB_UNAVAILABLE }
   const sinceMs = Date.parse(e.first_message_at)
   const sinceSec = Math.floor(sinceMs / 1000) - LIVE_READ_SLACK_S
-  const trigger = triggerOf(webhook)
-  switch (trigger.mode) {
-    case 'all': {
-      const found = await hasInboundSince(instance, [e.chat_jid], sinceSec, signal)
-      if (found) return { confirmed: true }
-      return { drop: `no new message in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
-    }
-    case 'wake':
-      if (await wakeConfirmed(instance, trigger, e.chat_jid, sinceSec, signal)) return { confirmed: true }
-      return { drop: `no triggering message (wake word or mention) in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
-    default:
-      return assertNever(trigger.mode, 'trigger mode')
-  }
+  if (await wakeConfirmed(instance, triggerOf(webhook), e.chat_jid, sinceSec, signal)) return { confirmed: true }
+  return { drop: `no triggering message (wake word or mention) in the chat since ${new Date(sinceMs).toISOString()}; hint not confirmed` }
 }
 
 /** Stored messages one wake check reads at most; a window holding more without a trigger is not confirmed. */
 const WAKE_CHECK_MAX_ROWS = 5_000
 
 /**
- * Wake mode's live read: one of the chat's stored messages since the notice's
+ * The live read itself: one of the chat's stored messages since the notice's
  * first triggers it under the webhook's *current* settings — the payload only
  * said one did. Pages forward through the window until one does, since replies
  * and chatter may fill its start. The app's own sends never count. Text is
@@ -1237,7 +1200,6 @@ export async function deliverEvent(e: ClaimedEvent, signal: AbortSignal): Promis
     until: e.last_message_at,
     count: e.message_count,
     timestamp,
-    triggerMode: triggerOf(webhook).mode,
   })
   const headers: Record<string, string> = {
     'content-type': 'application/json',

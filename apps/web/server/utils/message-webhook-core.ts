@@ -138,7 +138,7 @@ function isControl(item: Rec): boolean {
 /**
  * One message of a `messages.upsert` that passed the ingress filters, as held
  * **in memory only** while the delivery is handled: `text` and `mentioned`
- * exist so wake mode can decide, and are never stored, logged or sent.
+ * exist so the trigger can be decided, and are never stored, logged or sent.
  */
 export interface MessageItem {
   chatJid: string
@@ -154,7 +154,7 @@ export interface MessageItem {
 
 /**
  * The messages of an Evolution `messages.upsert` that may count, `fromMe` ones
- * included (wake mode decides about those); `undefined` for other events
+ * included (a wake word in one counts); `undefined` for other events
  * (`messages.set` is history import, not news). Content, mentions and `key.id`
  * are read into the items for the trigger decision only; pushName and
  * remoteJidAlt never.
@@ -197,9 +197,6 @@ export function extractMessageItems(payload: unknown, nowMs: number): { instance
   return { instance, items }
 }
 
-/** `all` mode's rule: everything but the account's own sends (an agent replying would wake itself). */
-export const ALL_MODE_ACCEPTS = (item: MessageItem): boolean => !item.fromMe
-
 /** One hint per chat over the items `accepts` takes; `count` = how many it took. */
 export function hintsFrom(items: readonly MessageItem[], accepts: (item: MessageItem) => boolean): MessageHint[] {
   const byChat = new Map<string, { first: number, last: number, count: number }>()
@@ -227,31 +224,15 @@ export function hintsFrom(items: readonly MessageItem[], accepts: (item: Message
   return hints
 }
 
-/**
- * `all` mode end to end: the chats an Evolution `messages.upsert` says have
- * news, one hint per chat, the account's own sends skipped.
- */
-export function extractMessageHints(payload: unknown, nowMs: number): { instance: string, hints: MessageHint[] } | undefined {
-  const extracted = extractMessageItems(payload, nowMs)
-  if (!extracted) return undefined
-  return { instance: extracted.instance, hints: hintsFrom(extracted.items, ALL_MODE_ACCEPTS) }
-}
+// ── what wakes a webhook ────────────────────────────────────────────────────
 
-// ── wake mode ──────────────────────────────────────────────────────────────
-
-export type TriggerMode = 'all' | 'wake'
-export const TRIGGER_MODES: readonly TriggerMode[] = ['all', 'wake']
-/** A new webhook's mode when none is given: 'all' would wake a bot on every message. Stored webhooks keep theirs. */
-export const DEFAULT_TRIGGER_MODE: TriggerMode = 'wake'
-
-/** A webhook's trigger settings. In `all` mode the other two are kept but unused. */
+/** A webhook's trigger settings: only a message that calls the bot counts, never ordinary chat. */
 export interface WebhookTrigger {
-  mode: TriggerMode
   wakeWords: readonly string[]
   mentionsMe: boolean
 }
 
-/** Used when a webhook switches to wake mode with no words given (owner's choice). */
+/** A new webhook's wake words when none are given. */
 export const DEFAULT_WAKE_WORDS: readonly string[] = ['mata']
 export const MAX_WAKE_WORDS = 20
 export const MAX_WAKE_WORD_LENGTH = 40
@@ -339,11 +320,10 @@ export function wakeWordMatcher(words: readonly string[]): (text: string) => boo
 /**
  * Whether one message counts toward a notice under `trigger`:
  *
- * - `all`: anything but the account's own sends.
- * - `wake`: a wake word in its text — the account's own messages included, so
- *   the owner can wake the bot from their phone, but never one this app sent
- *   (`sentByApp`: the bot's reply naming itself would wake it again) — or,
- *   with `mentionsMe`, a mention of the account (`ownJids`, bare) in a message
+ * - a wake word in its text — the account's own messages included, so the bot
+ *   can be woken from the phone, but never one this app sent (`sentByApp`: the
+ *   bot's reply naming itself would wake it again); or
+ * - with `mentionsMe`, a mention of the account (`ownJids`, bare) in a message
  *   someone else sent. `ownJids` undefined = unknown: mentions match nothing.
  */
 export function messageTriggers(
@@ -352,25 +332,14 @@ export function messageTriggers(
   matchWord: (text: string) => boolean,
   ownJids: ReadonlySet<string> | undefined,
 ): boolean {
-  switch (trigger.mode) {
-    case 'all':
-      return !item.fromMe
-    case 'wake':
-      if (item.text !== undefined && !item.sentByApp && matchWord(item.text)) return true
-      if (!trigger.mentionsMe || item.fromMe || !ownJids) return false
-      return item.mentioned.some(jid => ownJids.has(jid))
-    default:
-      return assertNeverMode(trigger.mode)
-  }
-}
-
-function assertNeverMode(mode: never): never {
-  throw new TypeError(`unknown trigger mode ${String(mode)}`)
+  if (item.text !== undefined && !item.sentByApp && matchWord(item.text)) return true
+  if (!trigger.mentionsMe || item.fromMe || !ownJids) return false
+  return item.mentioned.some(jid => ownJids.has(jid))
 }
 
 /** Whether a message with mentions could trigger only through `mentionsMe` — i.e. whether the account's own ids are worth reading. */
 export function needsOwnJids(trigger: WebhookTrigger, items: readonly Pick<MessageItem, 'fromMe' | 'mentioned'>[]): boolean {
-  return trigger.mode === 'wake' && trigger.mentionsMe && items.some(i => !i.fromMe && i.mentioned.length > 0)
+  return trigger.mentionsMe && items.some(i => !i.fromMe && i.mentioned.length > 0)
 }
 
 /** The account's own ids (bare) as far as they are known. */
@@ -580,25 +549,12 @@ export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> 
 
 // ── body ───────────────────────────────────────────────────────────────────
 
-/** Fixed text: nothing a stranger can write into a chat reaches the agent's prompt through it. */
-export const HINT_TEXT = 'New WhatsApp messages arrived in this chat. Call read-messages with jid set to chatJid (and since, to read only the new ones) using the same connector token. This notification carries no message content.'
-
 /**
- * Wake mode's fixed text. `since` is the first *triggering* message, so reading
- * from it would miss what people wrote before calling the bot.
+ * Fixed text: nothing a stranger can write into a chat reaches the agent's
+ * prompt through it. `since` is the first *triggering* message, so reading from
+ * it would miss what people wrote before calling the bot.
  */
-export const WAKE_HINT_TEXT = 'A message in this WhatsApp chat called for you: it contains one of your wake words or mentions this account. Call read-messages with jid set to chatJid, using the same connector token, and leave since out: it is only the time of the first message that called for you, and the messages before that one are usually its context. Read further pages until you have both. This notification carries no message content.'
-
-function hintTextFor(mode: TriggerMode): string {
-  switch (mode) {
-    case 'all':
-      return HINT_TEXT
-    case 'wake':
-      return WAKE_HINT_TEXT
-    default:
-      return assertNeverMode(mode)
-  }
-}
+export const HINT_TEXT = 'A message in this WhatsApp chat called for you: it contains one of your wake words or mentions this account. Call read-messages with jid set to chatJid, using the same connector token, and leave since out: it is only the time of the first message that called for you, and the messages before that one are usually its context. Read further pages until you have both. This notification carries no message content.'
 
 export function buildHintBody(e: {
   eventId: string
@@ -608,8 +564,6 @@ export function buildHintBody(e: {
   until: string
   count: number
   timestamp: number
-  /** Picks the fixed hint text; not sent itself. */
-  triggerMode: TriggerMode
 }): string {
   // The chat id reaches the receiver's prompt; callers check first, this is the backstop.
   if (!isHintChatJid(e.chatJid)) throw new TypeError('hint chatJid is not a strict chat id')
@@ -623,7 +577,7 @@ export function buildHintBody(e: {
     until: e.until,
     count: e.count,
     timestamp: e.timestamp,
-    hint: hintTextFor(e.triggerMode),
+    hint: HINT_TEXT,
   })
 }
 

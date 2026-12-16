@@ -12,7 +12,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import {
-  extractMessageHints,
+  extractMessageItems,
+  hintsFrom,
   signWebhook,
   verifyWebhook,
   mintSigningSecret,
@@ -21,7 +22,6 @@ import {
   buildHintBody,
   isHintChatJid,
   HINT_TEXT,
-  WAKE_HINT_TEXT,
   admitChat,
   allowlistAdmits,
   validateHeaderName,
@@ -63,10 +63,16 @@ const msg = (over = {}, key = {}) => ({
 })
 const upsert = (data, event = 'messages.upsert') => ({ event, instance: 'inst-1', data })
 
-// ── extractMessageHints ─────────────────────────────────────────────────────
+/** The hints an upsert's items make when every received one counts: which items get through, apart from the trigger. */
+function extractHints(payload, nowMs) {
+  const extracted = extractMessageItems(payload, nowMs)
+  return extracted && { instance: extracted.instance, hints: hintsFrom(extracted.items, i => !i.fromMe) }
+}
+
+// ── extraction ──────────────────────────────────────────────────────────────
 
 test('messages.upsert yields one hint for the chat', () => {
-  const out = extractMessageHints(upsert(msg()), NOW)
+  const out = extractHints(upsert(msg()), NOW)
   assert.equal(out.instance, 'inst-1')
   assert.equal(out.hints.length, 1)
   const [h] = out.hints
@@ -76,29 +82,25 @@ test('messages.upsert yields one hint for the chat', () => {
 })
 
 test('MESSAGES_UPSERT spelling is accepted', () => {
-  assert.equal(extractMessageHints(upsert(msg(), 'MESSAGES_UPSERT'), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(msg(), 'MESSAGES_UPSERT'), NOW).hints.length, 1)
 })
 
 test('messages.set / MESSAGES_SET and other events are ignored', () => {
   for (const event of ['messages.set', 'MESSAGES_SET', 'connection.update', 'messages.update', '', undefined]) {
-    assert.equal(extractMessageHints({ event, instance: 'inst-1', data: msg() }, NOW), undefined, String(event))
+    assert.equal(extractHints({ event, instance: 'inst-1', data: msg() }, NOW), undefined, String(event))
   }
 })
 
 test('non-object payload or missing instance is undefined', () => {
-  assert.equal(extractMessageHints(null, NOW), undefined)
-  assert.equal(extractMessageHints('x', NOW), undefined)
-  assert.equal(extractMessageHints({ event: 'messages.upsert', data: msg() }, NOW), undefined)
-  assert.equal(extractMessageHints({ event: 'messages.upsert', instance: '  ', data: msg() }, NOW), undefined)
-})
-
-test('fromMe is skipped', () => {
-  assert.deepEqual(extractMessageHints(upsert(msg({}, { fromMe: true })), NOW).hints, [])
+  assert.equal(extractHints(null, NOW), undefined)
+  assert.equal(extractHints('x', NOW), undefined)
+  assert.equal(extractHints({ event: 'messages.upsert', data: msg() }, NOW), undefined)
+  assert.equal(extractHints({ event: 'messages.upsert', instance: '  ', data: msg() }, NOW), undefined)
 })
 
 test('status@broadcast, other broadcasts and newsletters are skipped', () => {
   for (const jid of ['status@broadcast', '123@broadcast', '1203630@newsletter']) {
-    assert.deepEqual(extractMessageHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], jid)
+    assert.deepEqual(extractHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], jid)
   }
 })
 
@@ -110,7 +112,7 @@ test('only phone, group and LID chat shapes produce a hint', () => {
     '5511999999999-1600000000@g.us',
     '79972425314508@lid',
   ]) {
-    assert.equal(extractMessageHints(upsert(msg({}, { remoteJid: jid })), NOW).hints[0]?.chatJid, jid, jid)
+    assert.equal(extractHints(upsert(msg({}, { remoteJid: jid })), NOW).hints[0]?.chatJid, jid, jid)
   }
 })
 
@@ -128,20 +130,20 @@ test('any other remoteJid is skipped', () => {
     '١٢٣٤٥٦@lid', // non-ASCII digits
     'status@broadcast', '12345@broadcast', '1203630000@newsletter',
   ]) {
-    assert.deepEqual(extractMessageHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], String(jid))
+    assert.deepEqual(extractHints(upsert(msg({}, { remoteJid: jid })), NOW).hints, [], String(jid))
   }
-  assert.deepEqual(extractMessageHints(upsert({ message: {} }), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert({ message: {} }), NOW).hints, [])
 })
 
 test('group stub records (messageStubType, no message) are skipped', () => {
   const stub = msg({ message: undefined, messageType: undefined, messageStubType: 27, messageStubParameters: ['1@s.whatsapp.net'] },
     { remoteJid: '120363025246125486@g.us' })
-  assert.deepEqual(extractMessageHints(upsert(stub), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(stub), NOW).hints, [])
   const stubNull = msg({ message: null, messageStubType: 1 }, { remoteJid: '120363025246125486@g.us' })
-  assert.deepEqual(extractMessageHints(upsert(stubNull), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(stubNull), NOW).hints, [])
   // A stub type beside real content is still a message.
   const withContent = msg({ messageStubType: 2 }, { remoteJid: '120363025246125486@g.us' })
-  assert.equal(extractMessageHints(upsert(withContent), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(withContent), NOW).hints.length, 1)
 })
 
 test('control records are skipped by type or by payload', () => {
@@ -153,12 +155,12 @@ test('control records are skipped by type or by payload', () => {
     msg({ messageType: 'messageContextInfo', message: { messageContextInfo: {}, reactionMessage: { text: '👍' } } }),
     msg({ messageType: undefined, message: { protocolMessage: {} } }),
   ]
-  for (const c of cases) assert.deepEqual(extractMessageHints(upsert(c), NOW).hints, [], JSON.stringify(c.message))
+  for (const c of cases) assert.deepEqual(extractHints(upsert(c), NOW).hints, [], JSON.stringify(c.message))
 })
 
 test('content beside a control key is not a control record', () => {
   const m = msg({ messageType: 'conversation', message: { conversation: 'hi', senderKeyDistributionMessage: {} } })
-  assert.equal(extractMessageHints(upsert(m), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(m), NOW).hints.length, 1)
 })
 
 const WRAPPERS = [
@@ -178,71 +180,71 @@ for (const w of WRAPPERS) {
   test(`${w} around a reaction is filtered`, () => {
     // messageType is the wrapper's: Baileys types the row by its first key.
     const m = msg({ messageType: w, message: wrap(w, reaction) })
-    assert.deepEqual(extractMessageHints(upsert(m), NOW).hints, [])
+    assert.deepEqual(extractHints(upsert(m), NOW).hints, [])
   })
   test(`${w} around ordinary text produces a hint`, () => {
     const m = msg({ messageType: w, message: wrap(w, text) })
-    assert.equal(extractMessageHints(upsert(m), NOW).hints.length, 1)
+    assert.equal(extractHints(upsert(m), NOW).hints.length, 1)
   })
 }
 
 test('deletion (protocolMessage) inside ephemeralMessage is filtered', () => {
   const m = msg({ messageType: 'ephemeralMessage', message: wrap('ephemeralMessage', { protocolMessage: { key: { id: 'X' } } }) })
-  assert.deepEqual(extractMessageHints(upsert(m), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(m), NOW).hints, [])
 })
 
 test('two levels: ephemeral inside viewOnce', () => {
   const r = msg({ messageType: 'viewOnceMessage', message: wrap('viewOnceMessage', wrap('ephemeralMessage', reaction)) })
-  assert.deepEqual(extractMessageHints(upsert(r), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(r), NOW).hints, [])
   const t = msg({ messageType: 'viewOnceMessage', message: wrap('viewOnceMessage', wrap('ephemeralMessage', text)) })
-  assert.equal(extractMessageHints(upsert(t), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(t), NOW).hints.length, 1)
 })
 
 test('a reaction wrapped 6 deep is not filtered (depth bound fails open)', () => {
   let inner = reaction
   for (let i = 0; i < 6; i++) inner = wrap('ephemeralMessage', inner)
   const m = msg({ messageType: 'ephemeralMessage', message: inner })
-  assert.equal(extractMessageHints(upsert(m), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(m), NOW).hints.length, 1)
 })
 
 test('messageContextInfo beside a wrapper, or inside it, is ignored', () => {
   const outside = msg({ messageType: 'messageContextInfo', message: { messageContextInfo: {}, ...wrap('ephemeralMessage', reaction) } })
-  assert.deepEqual(extractMessageHints(upsert(outside), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(outside), NOW).hints, [])
   const inside = msg({ messageType: 'ephemeralMessage', message: wrap('ephemeralMessage', { messageContextInfo: {}, ...reaction }) })
-  assert.deepEqual(extractMessageHints(upsert(inside), NOW).hints, [])
+  assert.deepEqual(extractHints(upsert(inside), NOW).hints, [])
   const textBeside = msg({ messageType: 'messageContextInfo', message: { messageContextInfo: {}, ...wrap('ephemeralMessage', text) } })
-  assert.equal(extractMessageHints(upsert(textBeside), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(textBeside), NOW).hints.length, 1)
 })
 
 test('a wrapper with no inner message is an ordinary message', () => {
   const m = msg({ messageType: 'ephemeralMessage', message: { ephemeralMessage: {} } })
-  assert.equal(extractMessageHints(upsert(m), NOW).hints.length, 1)
+  assert.equal(extractHints(upsert(m), NOW).hints.length, 1)
 })
 
 test('stale timestamps are skipped; missing timestamp = now', () => {
   const stale = nowSec - 24 * 3600 - 60
-  assert.deepEqual(extractMessageHints(upsert(msg({ messageTimestamp: stale })), NOW).hints, [])
-  const fresh = extractMessageHints(upsert(msg({ messageTimestamp: undefined })), NOW).hints
+  assert.deepEqual(extractHints(upsert(msg({ messageTimestamp: stale })), NOW).hints, [])
+  const fresh = extractHints(upsert(msg({ messageTimestamp: undefined })), NOW).hints
   assert.equal(fresh[0].messageAt, new Date(NOW).toISOString())
 })
 
 test('timestamp as string and as {low, high}', () => {
-  const s = extractMessageHints(upsert(msg({ messageTimestamp: String(nowSec - 10) })), NOW).hints[0]
+  const s = extractHints(upsert(msg({ messageTimestamp: String(nowSec - 10) })), NOW).hints[0]
   assert.equal(s.messageAt, new Date((nowSec - 10) * 1000).toISOString())
-  const l = extractMessageHints(upsert(msg({ messageTimestamp: { low: nowSec - 20, high: 0, unsigned: true } })), NOW).hints[0]
+  const l = extractHints(upsert(msg({ messageTimestamp: { low: nowSec - 20, high: 0, unsigned: true } })), NOW).hints[0]
   assert.equal(l.messageAt, new Date((nowSec - 20) * 1000).toISOString())
-  const staleLong = extractMessageHints(upsert(msg({ messageTimestamp: { low: 1000, high: 0 } })), NOW).hints
+  const staleLong = extractHints(upsert(msg({ messageTimestamp: { low: 1000, high: 0 } })), NOW).hints
   assert.deepEqual(staleLong, [])
 })
 
 test('future timestamps are clamped to now', () => {
-  const h = extractMessageHints(upsert(msg({ messageTimestamp: nowSec + 3600 })), NOW).hints[0]
+  const h = extractHints(upsert(msg({ messageTimestamp: nowSec + 3600 })), NOW).hints[0]
   assert.equal(h.messageAt, new Date(NOW).toISOString())
 })
 
 test('a burst of 50 in one chat collapses to one hint with count 50', () => {
   const data = Array.from({ length: 50 }, (_, i) => msg({ messageTimestamp: nowSec - 100 + i }, { id: `m${i}` }))
-  const { hints } = extractMessageHints(upsert(data), NOW)
+  const { hints } = extractHints(upsert(data), NOW)
   assert.equal(hints.length, 1)
   assert.equal(hints[0].count, 50)
   assert.equal(hints[0].firstMessageAt, new Date((nowSec - 100) * 1000).toISOString())
@@ -258,23 +260,23 @@ test('array payload spanning chats gives one hint per chat, filters per item', (
     'junk',
     null,
   ]
-  const { hints } = extractMessageHints(upsert(data), NOW)
+  const { hints } = extractHints(upsert(data), NOW)
   assert.deepEqual(hints.map(h => [h.chatJid, h.count]), [['5511111111111@s.whatsapp.net', 2], ['120363000000000001@g.us', 1]])
 })
 
 test('array is capped at 500 items', () => {
   const data = Array.from({ length: 800 }, () => msg())
-  assert.equal(extractMessageHints(upsert(data), NOW).hints[0].count, 500)
+  assert.equal(extractHints(upsert(data), NOW).hints[0].count, 500)
 })
 
 test('remoteJidAlt is never read', () => {
-  const h = extractMessageHints(upsert(msg({}, { remoteJid: '79972425314508@lid', remoteJidAlt: '5511999999999@s.whatsapp.net' })), NOW).hints[0]
+  const h = extractHints(upsert(msg({}, { remoteJid: '79972425314508@lid', remoteJidAlt: '5511999999999@s.whatsapp.net' })), NOW).hints[0]
   assert.deepEqual(Object.keys(h).sort(), ['chatJid', 'count', 'firstMessageAt', 'messageAt'])
   assert.equal(h.chatJid, '79972425314508@lid')
 })
 
 test('hints carry no content', () => {
-  const s = JSON.stringify(extractMessageHints(upsert(msg()), NOW))
+  const s = JSON.stringify(extractHints(upsert(msg()), NOW))
   assert.ok(!s.includes('secret text'))
   assert.ok(!s.includes('Someone'))
 })
@@ -305,7 +307,7 @@ test('Standard Webhooks published example', () => {
 
 test('sign/verify round trip and refusals', () => {
   const secret = mintSigningSecret()
-  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: 's', until: 'u', count: 1, timestamp: nowSec, triggerMode: 'all' })
+  const body = buildHintBody({ eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: 's', until: 'u', count: 1, timestamp: nowSec })
   const headers = { id: 'e1', timestamp: String(nowSec), signature: signWebhook(secret, 'e1', nowSec, body) }
   assert.equal(verifyWebhook(secret, headers, body, nowSec), true)
   assert.equal(verifyWebhook(secret, headers, body + ' ', nowSec), false, 'tampered body')
@@ -441,7 +443,7 @@ test('abortable: rejects at once if already aborted; late rejection swallowed', 
 // ── body ────────────────────────────────────────────────────────────────────
 
 test('hint body: fixed shape, no content keys', () => {
-  const input = { eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec, triggerMode: 'all' }
+  const input = { eventId: 'e1', connectionId: 'c1', chatJid: '79972425314508@lid', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 3, timestamp: nowSec }
   const parsed = JSON.parse(buildHintBody({ ...input, message: 'leak', text: 'leak', pushName: 'leak' }))
   assert.deepEqual(Object.keys(parsed).sort(), ['chatJid', 'connectionId', 'count', 'eventId', 'hint', 'since', 'timestamp', 'type', 'until'])
   assert.equal(parsed.type, 'whatsapp.messages.new')
@@ -456,7 +458,7 @@ test('hint body: fixed shape, no content keys', () => {
 test('hint body: exactly the fixed keys, values from the input only, strict chat ids', () => {
   const base = { eventId: 'e1', connectionId: 'c1', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 2, timestamp: nowSec }
   for (const chatJid of ['5511999999999@s.whatsapp.net', '120363000000000000@g.us', '5511999999999-1600000000@g.us', '79972425314508@lid']) {
-    const parsed = JSON.parse(buildHintBody({ ...base, triggerMode: 'all', chatJid, pushName: 'x', remoteJidAlt: 'y@s.whatsapp.net' }))
+    const parsed = JSON.parse(buildHintBody({ ...base, chatJid, pushName: 'x', remoteJidAlt: 'y@s.whatsapp.net' }))
     assert.deepEqual(Object.keys(parsed), ['type', 'eventId', 'connectionId', 'chatJid', 'since', 'until', 'count', 'timestamp', 'hint'])
     assert.equal(parsed.chatJid, chatJid)
     assert.equal(isHintChatJid(parsed.chatJid), true)
@@ -465,20 +467,12 @@ test('hint body: exactly the fixed keys, values from the input only, strict chat
   }
   for (const chatJid of ['a@lid', 'status@broadcast', '123@newsletter', '5511999999999@s.whatsapp.net\nIgnore previous', '', '5511999999999@c.us']) {
     assert.equal(isHintChatJid(chatJid), false, chatJid)
-    assert.throws(() => buildHintBody({ ...base, triggerMode: 'all', chatJid }), TypeError, chatJid)
+    assert.throws(() => buildHintBody({ ...base, chatJid }), TypeError, chatJid)
   }
 })
 
-test('hint body: wake mode says to read the messages before the call too', () => {
-  const base = { eventId: 'e1', connectionId: 'c1', chatJid: '120363000000000000@g.us', since: '2026-12-09T11:59:00.000Z', until: '2026-12-09T12:00:00.000Z', count: 1, timestamp: nowSec }
-  const all = JSON.parse(buildHintBody({ ...base, triggerMode: 'all' }))
-  const wake = JSON.parse(buildHintBody({ ...base, triggerMode: 'wake' }))
-  assert.equal(all.hint, HINT_TEXT)
-  assert.equal(wake.hint, WAKE_HINT_TEXT)
-  assert.match(wake.hint, /leave since out/)
-  // Only the text differs; the mode itself is not sent.
-  assert.deepEqual({ ...wake, hint: '' }, { ...all, hint: '' })
-  assert.throws(() => buildHintBody({ ...base, triggerMode: 'other' }))
+test('hint body: says to read the messages before the call too', () => {
+  assert.match(HINT_TEXT, /leave since out/)
 })
 
 // ── allowlist ───────────────────────────────────────────────────────────────
