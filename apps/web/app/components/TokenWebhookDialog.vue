@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { toast } from 'vue-sonner'
+
 /**
  * A token's outbound message webhook (#381, docs/webhooks.md): where "new
  * messages in chat X" hints go, and the last deliveries.
@@ -108,8 +110,8 @@ function describeInterval(seconds: number): string {
 const { busy: saving, run: runSave } = useApiAction()
 const { busy: deleting, run: runDelete } = useApiAction()
 
-/** Bumped on every fresh open, so an answer for a previous token cannot land. */
-let generation = 0
+/** So an answer for a previous token, or a previous opening, cannot land. */
+const session = createWebhookDialogSession()
 
 function fillForm(w: WebhookView | null) {
   url.value = w?.url ?? ''
@@ -127,32 +129,33 @@ function fillForm(w: WebhookView | null) {
 
 async function load() {
   if (!props.tokenId) return
-  const mine = generation
+  const mine = session.opening()
   loading.value = true
   failed.value = false
   try {
     const result = await $fetch<{ available: boolean, webhook: WebhookView | null, recent: DeliveryView[] }>(
       `/api/tokens/${props.tokenId}/webhook`,
     )
-    if (mine !== generation) return
+    if (!session.isCurrent(mine)) return
     available.value = result.available
     webhook.value = result.webhook
     recent.value = result.recent
     fillForm(result.webhook)
   }
   catch {
-    if (mine === generation) failed.value = true
+    if (session.isCurrent(mine)) failed.value = true
   }
   finally {
-    if (mine === generation) loading.value = false
+    if (session.isCurrent(mine)) loading.value = false
   }
 }
 
-watch(() => [props.open, props.tokenId] as const, ([open]) => {
-  generation++
+watch(() => [props.open, props.tokenId] as const, ([open, tokenId]) => {
   webhook.value = null
   recent.value = []
   signingSecret.value = null
+  if (open) signingSecret.value = session.open(tokenId) ?? null
+  else session.close()
   failed.value = false
   available.value = true
   fillForm(null)
@@ -184,6 +187,8 @@ const headerNeedsReentry = computed(() =>
 async function save(rotateSecret = false) {
   if (!props.tokenId) return
   const tokenId = props.tokenId
+  const label = props.label
+  const mine = session.opening()
   const result = await runSave(
     () => $fetch<{ webhook: WebhookView, signingSecret?: string }>(`/api/tokens/${tokenId}/webhook`, {
       method: 'PUT',
@@ -207,6 +212,12 @@ async function save(rotateSecret = false) {
     },
   )
   if (!result) return
+  if (!session.settle(mine, result.signingSecret)) {
+    if (result.signingSecret) {
+      toast.info(`The webhook for “${label}” has a new signing secret. Open it to copy the secret.`)
+    }
+    return
+  }
   webhook.value = result.webhook
   if (result.signingSecret) signingSecret.value = result.signingSecret
   fillForm(result.webhook)
@@ -215,11 +226,14 @@ async function save(rotateSecret = false) {
 async function remove() {
   if (!props.tokenId) return
   const tokenId = props.tokenId
+  const mine = session.opening()
   const ok = await runDelete(
     () => $fetch<{ ok: boolean }>(`/api/tokens/${tokenId}/webhook`, { method: 'DELETE' }),
     { success: 'Webhook removed', failure: 'Could not remove the webhook' },
   )
   if (ok === undefined) return
+  session.forget(tokenId)
+  if (!session.isCurrent(mine)) return
   webhook.value = null
   recent.value = []
   signingSecret.value = null
