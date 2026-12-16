@@ -988,6 +988,49 @@ dbTest('(36) rotating the token rotates the webhook secret: new one signs, old f
   assert.ok(none.token)
 })
 
+/** The signing secret as stored; no API ever reads it back. */
+async function storedSigningSecret(token) {
+  const [row] = await sql`SELECT signing_secret FROM app.message_webhooks WHERE token_id = ${token.id}`
+  return row.signing_secret
+}
+
+dbTest('(36a) collecting an approved request\'s token leaves the webhook secret alone; a later rotation replaces it', async () => {
+  const s = await setup({ token: { requested_at: new Date(), approved_at: new Date(), secret_issued: false } })
+  const collected = await mods.tokens.rotateToken(s.token)
+  assert.ok(collected.token)
+  assert.equal(collected.record.secretIssued, true)
+  assert.equal(collected.webhookSecretRotated, undefined)
+  assert.equal(collected.webhookSigningSecret, undefined)
+  assert.equal(await storedSigningSecret(s.token), s.signingSecret, 'the receiver a manager configured keeps verifying')
+
+  const [issued] = await sql`SELECT * FROM app.mcp_tokens WHERE id = ${s.token.id}`
+  const rotated = await mods.tokens.rotateToken(issued)
+  assert.equal(rotated.webhookSecretRotated, true)
+  assert.notEqual(await storedSigningSecret(s.token), s.signingSecret)
+})
+
+dbTest('(36b) a revoke or expiry that lands before the rotation wins: 422, token and webhook keep their secrets', async () => {
+  for (const [change, pattern] of [
+    [tx => tx`UPDATE app.mcp_tokens SET revoked = true WHERE id = ${tx.tokenId}`, /revoked/],
+    [tx => tx`UPDATE app.mcp_tokens SET expires_at = now() - interval '1 minute' WHERE id = ${tx.tokenId}`, /expired/],
+  ]) {
+    const s = await setup()
+    // The change holds the row while the rotation, which read it before, waits.
+    let rotation
+    await sql.begin(async (tx) => {
+      tx.tokenId = s.token.id
+      await change(tx)
+      rotation = mods.tokens.rotateToken(s.token, { revealWebhookSecret: true })
+      rotation.catch(() => {})
+      await pause(100)
+    })
+    await rejectsWith(rotation, 422, pattern)
+    const [after] = await sql`SELECT token_hash FROM app.mcp_tokens WHERE id = ${s.token.id}`
+    assert.equal(after.token_hash, s.token.token_hash)
+    assert.equal(await storedSigningSecret(s.token), s.signingSecret)
+  }
+})
+
 dbTest('(37) prune removes the app\'s own-send ids after two days', async () => {
   const s = await setup()
   await sql`INSERT INTO app.message_webhook_own_sends (instance, message_id, at)

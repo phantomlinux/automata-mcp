@@ -219,6 +219,10 @@ most its 30-second deadline — may still arrive signed with the old one.)
   who issues a readable one with **Rotate signing secret** in the **Webhook**
   dialog. Until then a receiver that checks signatures refuses the notices.
 
+**Collecting a token for the first time is not a rotation.** When a member's
+request was approved, their first **Get token** leaves the webhook's signing
+secret as it is, so a receiver a manager already set up keeps working.
+
 The webhook's URL and auth header are untouched by rotation; change those in
 the **Webhook** dialog.
 

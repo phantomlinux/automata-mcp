@@ -190,6 +190,29 @@ export async function createToken(input: CreateTokenInput, db?: Db): Promise<{ t
   return { token, record: toPublicToken(record!) }
 }
 
+/** 422 unless a new secret for this token would authenticate. */
+function assertRotatable(token: AppMcpToken): void {
+  if (isPendingRequest(token) && !token.revoked) {
+    throw createError({
+      statusCode: 422,
+      statusMessage: 'This token is still waiting for approval. You can get it once it is approved.',
+    })
+  }
+  if (token.revoked) {
+    throw createError({
+      statusCode: 422,
+      statusMessage: 'This token has been revoked. Ask an admin for a new one instead.',
+    })
+  }
+  if (token.expires_at && new Date(token.expires_at).getTime() <= Date.now()) {
+    throw createError({
+      statusCode: 422,
+      statusMessage: 'This token has expired, so a new secret for it would not work. '
+        + 'Ask an admin for a new one instead.',
+    })
+  }
+}
+
 /**
  * Change a token's scope without reissuing it.
  *
@@ -219,42 +242,31 @@ export async function createToken(input: CreateTokenInput, db?: Db): Promise<{ t
  * the new secret. The new secret is returned only with `revealWebhookSecret`
  * (the caller manages the connection) — the holder never sees a webhook's
  * secret, at creation or here; they get `webhookSecretRotated` and a manager
- * issues one they can read.
+ * issues one they can read. Not on **first issuance** (an approved request's
+ * "Get token"): nothing has leaked, and re-keying would break a receiver
+ * already configured, with the new secret shown to nobody.
  */
 export async function rotateToken(
   token: AppMcpToken,
   opts: { revealWebhookSecret?: boolean } = {},
 ): Promise<{ token: string, record: PublicToken, webhookSecretRotated?: true, webhookSigningSecret?: string }> {
-  if (isPendingRequest(token) && !token.revoked) {
-    throw createError({
-      statusCode: 422,
-      statusMessage: 'This token is still waiting for approval. You can get it once it is approved.',
-    })
-  }
-  if (token.revoked) {
-    throw createError({
-      statusCode: 422,
-      statusMessage: 'This token has been revoked. Ask an admin for a new one instead.',
-    })
-  }
-  if (token.expires_at && new Date(token.expires_at).getTime() <= Date.now()) {
-    throw createError({
-      statusCode: 422,
-      statusMessage: 'This token has expired, so a new secret for it would not work. '
-        + 'Ask an admin for a new one instead.',
-    })
-  }
-
   const { token: plaintext, hash } = mintMcpToken()
   const sql = await appDb()
   const { record, webhookSecret } = await sql.begin(async (tx) => {
+    // Decided on the row as locked here, not on the caller's copy: a revoke
+    // that committed meanwhile wins, and a later one waits for this to finish.
+    const [current] = await tx<AppMcpToken[]>`SELECT * FROM app.mcp_tokens WHERE id = ${token.id} FOR UPDATE`
+    if (!current) throw createError({ statusCode: 404, statusMessage: 'Not found' })
+    assertRotatable(current)
     const [row] = await tx<AppMcpToken[]>`
       UPDATE app.mcp_tokens SET token_hash = ${hash}, secret_issued = true, updated = now()
       WHERE id = ${token.id}
       RETURNING *
     `
-    if (!row) throw createError({ statusCode: 404, statusMessage: 'Not found' })
-    return { record: row, webhookSecret: await rotateWebhookSecretIn(tx, token.id) }
+    // First issuance ("Get token"): no secret was out, so none has leaked, and
+    // a manager may already have given the webhook's to the receiver.
+    const webhookSecret = current.secret_issued ? await rotateWebhookSecretIn(tx, token.id) : undefined
+    return { record: row!, webhookSecret }
   })
   return {
     token: plaintext,
