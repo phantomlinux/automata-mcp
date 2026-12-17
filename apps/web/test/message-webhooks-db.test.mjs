@@ -1105,6 +1105,59 @@ dbTest('(32g) LID links that could not be read leave the own ids open, not settl
   assert.equal((await eventsOf(s.token))[0].status, 'delivered')
 })
 
+// Own-LID @mention miss (docs/specs/381-own-lid-mention.md). Ids are placeholders.
+const MISS_GROUP = '120363000000000000@g.us'
+const MISS_OWN_PHONE = '6500000000@s.whatsapp.net'
+const MISS_OWN_LID = '100000000000001@lid'
+const MISS_MEMBER_LID = '100000000000002@lid'
+
+/** Evolution's messages.upsert for a LID-group member message that @mentions `mentionedJid`. */
+function ownLidMentionUpsert(instanceName, mentionedJid) {
+  return {
+    event: 'messages.upsert',
+    instance: instanceName,
+    data: {
+      key: { remoteJid: MISS_GROUP, fromMe: false, id: 'PLACEHOLDERMSGID0001', participant: MISS_MEMBER_LID },
+      pushName: 'Someone',
+      message: { conversation: '@100000000000001 test check tagging working or not' },
+      contextInfo: { mentionedJid: [mentionedJid], expiration: 0, groupMentions: [] },
+      messageType: 'conversation',
+      messageTimestamp: Math.floor(Date.now() / 1000) - 2,
+    },
+  }
+}
+
+// EXPECTED TO FAIL until the own-LID fix lands (Chong writes it; see
+// docs/specs/381-own-lid-mention.md §4). When the fix is in, this should pass;
+// remove the "FAILS today" note then. Today the account's own LID is never
+// learned: its fromMe group rows (sent through the API) carry no participant or
+// participantAlt, and the LID links hold no own LID, yet readOwnIds marks the
+// own ids complete with only the phone JID (message-webhooks.ts ~:630). A
+// mention of the own LID then matches nothing and is dropped silently.
+dbTest('(32h) FAILS today: own fromMe group rows without a participant, links without the own LID: a mention of the own LID is queued', async () => {
+  const s = await setup({ webhook: { wakeWords: ['mata'], mentionsMe: true } })
+  mw.forgetOwnIdsForTests()
+  await sql`INSERT INTO public."Instance" (id, "connectionStatus", "ownerJid") VALUES (${s.instance.instance_id}, 'open', ${MISS_OWN_PHONE})`
+  // The account's own group posts, as stored when sent through the API: no participant, no participantAlt.
+  await addMessage(s.instance, MISS_GROUP, { fromMe: true, message: { conversation: 'hello group' }, ageSec: 3600 })
+  await addMessage(s.instance, MISS_GROUP, { fromMe: true, message: { conversation: 'reply' }, ageSec: 1800 })
+  const [own] = await sql`SELECT key FROM public."Message" WHERE "instanceId" = ${s.instance.instance_id} AND key->>'fromMe' = 'true' LIMIT 1`
+  assert.ok(!('participant' in own.key) && !('participantAlt' in own.key), 'own rows carry no participant')
+  assert.equal(await mods['evolution-db'].readOwnLid(s.instance, deadline()), undefined, 'readOwnLid finds no own LID')
+  // The LID links read succeeds (available) but has no link for the account's own number.
+  shim.links.current = shim.NO_LINKS
+  assert.equal(shim.links.current.available, true)
+
+  // A member @mentions the account by its LID, with no wake word in the text.
+  const { items } = core.extractMessageItems(ownLidMentionUpsert(s.instance.name, MISS_OWN_LID), Date.now())
+  assert.equal(items.length, 1)
+  assert.deepEqual(items[0].mentioned, [MISS_OWN_LID])
+  const queued = await mw.enqueueMessageHints(s.instance.name, items)
+  assert.equal(queued, 1,
+    'a group @mention of the account by its own LID should queue a webhook event (wake mode, mentions on, no wake word); today it queues nothing')
+  assert.equal((await eventsOf(s.token)).length, 1, 'one event row for the mention')
+})
+
 dbTest('(33) minimum interval across two workers: later triggers fold into one notice at the interval end, new id', async () => {
   const s = await setup({ webhook: { minIntervalSeconds: 900 } })
   await addMessage(s.instance, PHONE)
